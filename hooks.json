@@ -1,0 +1,26 @@
+{
+  "external-models-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp_external-models_external-models_ask_external_model",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/ask-guard.mjs sync",
+            "timeout": 2
+          }
+        ]
+      },
+      {
+        "matcher": "mcp_external-models_external-models_start_external_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/ask-guard.mjs async",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  }
+}

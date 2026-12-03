@@ -1,0 +1,12 @@
+{
+  "name": "external-models",
+  "displayName": "External Models",
+  "version": "1.2.0",
+  "logo": "assets/logo.svg",
+  "description": "Connect external OpenAI-compatible AI gateways (SubQ Savant 1.4 with 4M context, EIDE Pro GPT-6.2 Astra/Sol Free) as MCP tools orchestrated by Gemini 4 Neon, with async jobs, line-range slicing, retries, and PreToolUse guards.",
+  "suggestedPrompts": [
+    "List all configured external gateway models",
+    "Ask subq-savant-1.4 to analyze a large log or code file",
+    "Compare an answer between gpt-6.2-astra-free and gpt-6.2-sol-free"
+  ]
+}

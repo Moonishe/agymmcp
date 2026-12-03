@@ -1,0 +1,31 @@
+{
+  "defaultModel": "subq-savant-1.4",
+  "defaultMaxTokens": 128000,
+  "defaultReasoningEffort": "high",
+  "models": {
+    "subq-savant-1.4": {
+      "baseUrl": "https://api.subq.ai/v1",
+      "apiKey": "",
+      "model": "subq-savant-1.4",
+      "apiType": "chat_completions",
+      "contextWindow": 1048576,
+      "description": "SubQ Savant 1.4 (1,048,576 total token window)"
+    },
+    "gpt-6.2-sol": {
+      "baseUrl": "https://gateway.hexide.fun/v1",
+      "apiKey": "",
+      "model": "gpt-6.2-sol",
+      "apiType": "chat_completions",
+      "contextWindow": 1000000,
+      "description": "GPT-6.2 Sol (1M context)"
+    },
+    "gpt-6.2-astra-free": {
+      "baseUrl": "https://eide.pro/v1",
+      "apiKey": "",
+      "model": "gpt-6.2-astra-free",
+      "apiType": "chat_completions",
+      "maxRequestBytes": 8000,
+      "description": "GPT-6.2 Astra Free (8KB request body limit)"
+    }
+  }
+}
