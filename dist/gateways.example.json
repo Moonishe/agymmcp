@@ -5,27 +5,126 @@
   "models": {
     "subq-savant-1.4": {
       "baseUrl": "https://api.subq.ai/v1",
-      "apiKey": "",
+      "apiKey": "YOUR_SUBQ_API_KEY",
       "model": "subq-savant-1.4",
       "apiType": "chat_completions",
       "contextWindow": 1048576,
-      "description": "SubQ Savant 1.4 (1,048,576 total token window)"
+      "maxPromptTokens": 800000,
+      "description": "SubQ Savant 1.4 (1,048,576 total token window; keep prompt <=800K for long outputs)"
     },
     "gpt-6.2-sol": {
       "baseUrl": "https://gateway.hexide.fun/v1",
-      "apiKey": "",
+      "apiKey": "YOUR_HEXIDE_API_KEY",
       "model": "gpt-6.2-sol",
       "apiType": "chat_completions",
       "contextWindow": 1000000,
-      "description": "GPT-6.2 Sol (1M context)"
+      "fallbackModel": "gpt-6.2-sol-free",
+      "description": "GPT-6.2 Sol (1M context) via gateway.hexide.fun ($2/$0.10/$10; >272K: $4/$0.20/$15)",
+      "pricing": {
+        "input": 2,
+        "cachedInput": 0.1,
+        "output": 10,
+        "tiers": [
+          {
+            "above": 272000,
+            "input": 4,
+            "cachedInput": 0.2,
+            "output": 15
+          }
+        ]
+      }
+    },
+    "gpt-6.2-astra": {
+      "baseUrl": "https://gateway.hexide.fun/v1",
+      "apiKey": "YOUR_HEXIDE_API_KEY",
+      "model": "gpt-6.2-astra",
+      "apiType": "chat_completions",
+      "contextWindow": 1000000,
+      "fallbackModel": "gpt-6.2-astra-free",
+      "description": "GPT-6.2 Astra (1M context) via gateway.hexide.fun ($8/$0.40/$40; >272K: $16/$0.80/$60)",
+      "pricing": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "output": 40,
+        "tiers": [
+          {
+            "above": 272000,
+            "input": 16,
+            "cachedInput": 0.8,
+            "output": 60
+          }
+        ]
+      }
+    },
+    "gemini-4-neon": {
+      "baseUrl": "https://gateway.hexide.fun/v1",
+      "apiKey": "YOUR_HEXIDE_API_KEY",
+      "model": "gemini-4-neon",
+      "apiType": "chat_completions",
+      "contextWindow": 1000000,
+      "description": "Gemini 4 Neon (1M context) via gateway.hexide.fun ($2/$0.10/$10; >200K: $4/$0.20/$15)",
+      "pricing": {
+        "input": 2,
+        "cachedInput": 0.1,
+        "output": 10,
+        "tiers": [
+          {
+            "above": 200000,
+            "input": 4,
+            "cachedInput": 0.2,
+            "output": 15
+          }
+        ]
+      }
+    },
+    "gemini-4-hydrogen": {
+      "baseUrl": "https://gateway.hexide.fun/v1",
+      "apiKey": "YOUR_HEXIDE_API_KEY",
+      "model": "gemini-4-hydrogen",
+      "apiType": "chat_completions",
+      "contextWindow": 1000000,
+      "description": "Gemini 4 Hydrogen (1M context) via gateway.hexide.fun ($1/$0.05/$5; >200K: $2/$0.10/$7)",
+      "pricing": {
+        "input": 1,
+        "cachedInput": 0.05,
+        "output": 5,
+        "tiers": [
+          {
+            "above": 200000,
+            "input": 2,
+            "cachedInput": 0.1,
+            "output": 7
+          }
+        ]
+      }
     },
     "gpt-6.2-astra-free": {
       "baseUrl": "https://eide.pro/v1",
-      "apiKey": "",
+      "apiKey": "YOUR_EIDE_API_KEY",
       "model": "gpt-6.2-astra-free",
       "apiType": "chat_completions",
       "maxRequestBytes": 8000,
-      "description": "GPT-6.2 Astra Free (8KB request body limit)"
+      "fallbackModel": "gpt-6.2-sol-free",
+      "description": "GPT-6.2 Astra Free via eide.pro (8KB request body limit; use hexide.fun for larger payloads)",
+      "pricing": {
+        "input": 0,
+        "cachedInput": 0,
+        "output": 0
+      }
+    },
+    "gpt-6.2-sol-free": {
+      "baseUrl": "https://eide.pro/v1",
+      "apiKey": "YOUR_EIDE_API_KEY",
+      "model": "gpt-6.2-sol-free",
+      "apiType": "chat_completions",
+      "maxRequestBytes": 8000,
+      "fallbackModel": "gpt-6.2-astra-free",
+      "description": "GPT-6.2 Sol Free via eide.pro (8KB request body limit; use hexide.fun for larger payloads)",
+      "pricing": {
+        "input": 0,
+        "cachedInput": 0,
+        "output": 0
+      }
     }
   }
 }

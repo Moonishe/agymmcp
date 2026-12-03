@@ -1,12 +1,21 @@
 {
-  "name": "agymmcp",
-  "version": "1.4.0",
-  "description": "External Models & Gateways MCP plugin for Google Antigravity with interactive MCP App panel, SSE streaming, long-polling background tasks, and PreToolUse guards.",
-  "type": "module",
+  "name": "external-models",
+  "version": "2.0.0",
+  "description": "Antigravity MCP plugin connecting external OpenAI-compatible AI gateways with adaptive async jobs, token/cost tracking, auto spill-to-file, pre-flight dry_run & file filtering, PreToolUse guards, and an interactive Monitoring UI.",
   "scripts": {
-    "build": "node ui/build.mjs"
+    "build:ui": "node ui/build.mjs",
+    "test": "node --test test/*.test.mjs"
   },
-  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "openai",
+    "llm-gateway"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "esbuild": "^0.28.2"
