@@ -294,6 +294,24 @@ describe("external-models MCP server (P1–P5)", () => {
         } else if (promptText.includes("__DEEPSEEK_USAGE__")) {
           usage = { prompt_tokens: 3_000, completion_tokens: 150, prompt_cache_hit_tokens: 1_800 };
           reply = "DeepSeek cache reply";
+        } else if (promptText.includes("__ZERO_FALLBACK_CACHE__")) {
+          // Gateway populates OpenAI prompt_tokens_details.cached_tokens=0 alongside real DeepSeek prompt_cache_hit_tokens=1200
+          usage = {
+            prompt_tokens: 2_500,
+            completion_tokens: 100,
+            prompt_tokens_details: { cached_tokens: 0 },
+            prompt_cache_hit_tokens: 1_200,
+          };
+          reply = "Zero-override cache reply";
+        } else if (promptText.includes("__ANTHROPIC_CACHE_CREATE__")) {
+          // Anthropic usage: input_tokens excludes both cache_read_input_tokens and cache_creation_input_tokens
+          usage = {
+            input_tokens: 400,
+            cache_creation_input_tokens: 1_600,
+            cache_read_input_tokens: 2_000,
+            output_tokens: 120,
+          };
+          reply = "Anthropic create+read reply";
         } else if (promptText.includes("__EMPTY_LENGTH__")) {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           res.write(
@@ -1537,5 +1555,159 @@ describe("external-models MCP server (P1–P5)", () => {
 
     // Cleanup
     await client.callTool("manage_external_session", { action: "delete", session_id: "p10-fallback" });
+  });
+
+  it("P11: file mtime/size refresh, same-request overlap dedup, deleted-model repin, cross-process session sync, usage cache max/Anthropic creation, committed flag & sync lock fast-fail", async () => {
+    const sessionsDir = path.join(path.dirname(usageFile), "sessions");
+    const editablePath = path.join(fixturesDir, "src", "editable.ts");
+    await fsp.writeFile(editablePath, "export const v = 1;\nexport const w = 2;\nexport const z = 3;\n");
+
+    // 1. Same-request overlap dedup (wider range covers narrower slice) + file modification refresh on Turn 2
+    const hitsBefore1 = mockHits.length;
+    const t1 = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      model: "gpt-6.2-sol",
+      file_paths: [`${editablePath}:1-3`, `${editablePath}:1-2`],
+      prompt: "Turn 1 check editable.ts",
+    });
+    assert.ok(!t1.result.isError, t1.result.content[0].text);
+    const t1UserMsg = mockHits[hitsBefore1].messages[0].content;
+    const matchesT1 = t1UserMsg.match(/=== FILE:/g) || [];
+    assert.equal(matchesT1.length, 1, "Same-request narrower sub-range must be skipped when wider range is present");
+
+    // Modify file on disk (size + mtime change) -> Turn 2 must re-attach with UPDATED marker instead of skipping
+    await fsp.writeFile(editablePath, "export const v = 100;\nexport const w = 200;\nexport const z = 300;\nexport const extra = 400;\n");
+    const hitsBefore2 = mockHits.length;
+    const t2 = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      file_paths: [`${editablePath}:1-2`],
+      prompt: "Turn 2 verify edit",
+    });
+    assert.ok(!t2.result.isError, t2.result.content[0].text);
+    const t2UserMsg = mockHits[hitsBefore2].messages[2].content;
+    assert.match(t2UserMsg, /UPDATED since earlier turn/);
+    assert.match(t2UserMsg, /export const v = 100/);
+
+    // Turn 3 with unchanged file & same range -> skipped again
+    const hitsBefore3 = mockHits.length;
+    const t3 = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      file_paths: [`${editablePath}:1-2`],
+      prompt: "Turn 3 unchanged",
+    });
+    assert.ok(!t3.result.isError);
+    assert.doesNotMatch(mockHits[hitsBefore3].messages[4].content, /export const v = 100/);
+
+    // 2. Usage: prompt_tokens_details.cached_tokens=0 must NOT shadow prompt_cache_hit_tokens=1200;
+    //    Anthropic cache_creation_input_tokens must be counted in promptTokens.
+    const tZeroCache = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      prompt: "__ZERO_FALLBACK_CACHE__ test",
+    });
+    assert.ok(!tZeroCache.result.isError);
+    assert.match(tZeroCache.result.content[0].text, /1\.2k cached/);
+
+    const tAnthropicCreate = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      prompt: "__ANTHROPIC_CACHE_CREATE__ test",
+    });
+    assert.ok(!tAnthropicCreate.result.isError);
+    assert.match(tAnthropicCreate.result.content[0].text, /4k in \(2k cached\)/);
+
+    // 3. app_send_session_message reports committed: false on empty length reply (so UI preserves draft)
+    const emptyUi = await client.callTool("app_send_session_message", {
+      session_id: "p11-refresh",
+      prompt: "__EMPTY_LENGTH__ ui empty",
+    });
+    assert.ok(!emptyUi.result.isError);
+    assert.equal(emptyUi.result.structuredContent.committed, false);
+
+    // 4. Cross-process session reload & external deletion detection
+    const diskPath = path.join(sessionsDir, "p11-refresh.json");
+    const rawDisk = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    rawDisk.messages.push({ role: "user", content: "External process turn" }, { role: "assistant", content: "External reply" });
+    rawDisk.updatedAt = new Date(Date.now() + 2000).toISOString();
+    await fsp.writeFile(diskPath, JSON.stringify(rawDisk, null, 2));
+    const futureTime = new Date(Date.now() + 5000);
+    await fsp.utimes(diskPath, futureTime, futureTime);
+
+    const histReloaded = await client.callTool("manage_external_session", {
+      action: "get_history",
+      session_id: "p11-refresh",
+    });
+    assert.ok(
+      histReloaded.result.structuredContent.session.messages.some((m) => m.content === "External reply"),
+      "loadSession must reload when on-disk JSON mtime changed"
+    );
+
+    // Session pinned to a deleted model alias auto-repins to defaultModel instead of throwing Unknown model
+    const deletedModelDisk = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    deletedModelDisk.model = "removed-model-alias";
+    await fsp.writeFile(diskPath, JSON.stringify(deletedModelDisk, null, 2));
+    const futureTime2 = new Date(Date.now() + 10000);
+    await fsp.utimes(diskPath, futureTime2, futureTime2);
+    const repinned = await client.callTool("ask_external_model", {
+      session_id: "p11-refresh",
+      prompt: "Continue after model deletion",
+    });
+    assert.ok(!repinned.result.isError, repinned.result.content[0].text);
+    const diskAfterRepin = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(diskAfterRepin.model, "gpt-6.2-sol");
+
+    // External deletion from disk removes stale entry from list & get_history
+    await fsp.unlink(diskPath);
+    const listAfterUnlink = await client.callTool("manage_external_session", { action: "list" });
+    assert.ok(!listAfterUnlink.result.structuredContent.sessions.some((s) => s.session_id === "p11-refresh"));
+
+    // 5. Sync call fast-fails cleanly instead of hanging when another slow task holds the same session lock
+    const fastFailClient = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: usageFile,
+      EXTERNAL_MODELS_SPILL_BYTES: "4096",
+      EXTERNAL_MODELS_SYNC_LOCK_WAIT_MS: "250",
+    });
+    try {
+      const slowStart = await fastFailClient.callTool("start_external_task", {
+        session_id: "p11-lock-busy",
+        model: "gpt-6.2-sol",
+        prompt: "__SLOW__ hold lock",
+        wait_seconds: 0,
+      });
+      const slowJob = JSON.parse(slowStart.result.content[0].text);
+      assert.equal(slowJob.status, "running");
+
+      const busySync = await fastFailClient.callTool("ask_external_model", {
+        session_id: "p11-lock-busy",
+        prompt: "Sync call while busy",
+      });
+      assert.equal(busySync.result.isError, true);
+      assert.match(busySync.result.content[0].text, /busy with another in-flight turn/i);
+      assert.match(busySync.result.content[0].text, new RegExp(slowJob.job_id));
+
+      // Wait for background job to finish cleanly and verify the aborted sync turn was NOT committed
+      const done = await fastFailClient.callTool("get_external_task", {
+        job_id: slowJob.job_id,
+        wait_seconds: 10,
+      });
+      assert.ok(!done.result.isError);
+      const hist = await fastFailClient.callTool("manage_external_session", {
+        action: "get_history",
+        session_id: "p11-lock-busy",
+      });
+      assert.equal(hist.result.structuredContent.session.messages.length, 2);
+      await fastFailClient.callTool("manage_external_session", { action: "delete", session_id: "p11-lock-busy" });
+    } finally {
+      await fastFailClient.close();
+    }
+
+    // 6. Built panel.html has preserved prefix-details ID, committed check, and parses cleanly
+    const html = await fsp.readFile(path.join(ROOT, "dist", "panel.html"), "utf8");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+    assert.ok(scriptMatch && scriptMatch[1].length > 1000);
+    assert.doesNotThrow(() => new Function(scriptMatch[1]));
+    assert.match(html, /chat-prefix-details/);
+    assert.match(html, /\.committed===!1|\.committed === false/);
   });
 });

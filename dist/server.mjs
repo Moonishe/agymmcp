@@ -46,8 +46,14 @@ const SYNC_DEADLINE_MS = 165_000;
 const ASYNC_DEADLINE_MS = 15 * 60 * 1000;
 const ASYNC_DISPATCHER_TIMEOUT_MS = Math.max(ASYNC_DEADLINE_MS + 5 * 60 * 1000, 20 * 60 * 1000);
 const ASYNC_CONNECT_TIMEOUT_MS = 30_000;
+const SYNC_SESSION_LOCK_WAIT_MS = (() => {
+  const n = Number((process.env.EXTERNAL_MODELS_SYNC_LOCK_WAIT_MS || "").trim() || 10_000);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 10_000;
+})();
 const jobs = new Map();
 const sessions = new Map();
+// session_id -> mtimeMs of the on-disk JSON backing the cached in-memory copy (detects writes by other server processes)
+const sessionDiskMtimes = new Map();
 const sessionLocks = new Map();
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 
@@ -178,7 +184,9 @@ function sessionFilePath(sessionId) {
   return fp;
 }
 
-async function withSessionLock(sessionId, fn) {
+// opts.waitMs > 0 bounds how long to wait for an in-flight turn on the same session; on timeout throws opts.busyError()
+// without ever running fn (so a caller that already gave up can never commit an orphaned turn later).
+async function withSessionLock(sessionId, fn, opts = {}) {
   const id = validateSessionId(sessionId);
   const prev = sessionLocks.get(id) || Promise.resolve();
   let release;
@@ -187,15 +195,44 @@ async function withSessionLock(sessionId, fn) {
   });
   const tail = prev.catch(() => {}).then(() => next);
   sessionLocks.set(id, tail);
-  await prev.catch(() => {});
+  const cleanup = () => {
+    if (sessionLocks.get(id) === tail) {
+      sessionLocks.delete(id);
+    }
+  };
+  if (opts.waitMs > 0) {
+    let timer;
+    const acquired = await Promise.race([
+      prev.catch(() => {}).then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), opts.waitMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!acquired) {
+      release();
+      void tail.then(cleanup);
+      throw opts.busyError ? opts.busyError(id) : new Error(`Session "${id}" is busy.`);
+    }
+  } else {
+    await prev.catch(() => {});
+  }
   try {
     return await fn();
   } finally {
     release();
-    if (sessionLocks.get(id) === tail) {
-      sessionLocks.delete(id);
-    }
+    cleanup();
   }
+}
+
+function sessionBusyError(id) {
+  const running = [...jobs.values()].filter((j) => j.status === "running" && j.sessionId === id).map((j) => j.id);
+  const jobHint = running.length
+    ? ` Running job(s): ${running.join(", ")} — wait via get_external_task({ job_ids: ${JSON.stringify(running)}, wait_seconds: 120 }) first,`
+    : " Wait for it to finish first,";
+  return new Error(
+    `Session "${id}" is busy with another in-flight turn (waited ${Math.round(SYNC_SESSION_LOCK_WAIT_MS / 1000)}s).${jobHint} or use start_external_task (queues behind it), or a different session_id.`
+  );
 }
 
 function stripReasoningBlocks(text) {
@@ -217,12 +254,19 @@ function normalizeSessionRecord(raw, fallbackId) {
   const attachedFiles = Array.isArray(raw.attached_files)
     ? raw.attached_files.map((s) => String(s || "").trim()).filter(Boolean)
     : [];
+  const attachedStamps = {};
+  if (raw.attached_stamps && typeof raw.attached_stamps === "object" && !Array.isArray(raw.attached_stamps)) {
+    for (const [k, v] of Object.entries(raw.attached_stamps)) {
+      if (typeof v === "string" && v) attachedStamps[String(k).replace(/\\/g, "/").toLowerCase()] = v;
+    }
+  }
   return {
     session_id: sid,
     model: typeof raw.model === "string" ? raw.model : "",
     system: typeof raw.system === "string" && raw.system.length > 0 ? raw.system : null,
     messages,
     attached_files: attachedFiles,
+    attached_stamps: attachedStamps,
     cachedTokens: Number.isFinite(Number(raw.cachedTokens)) && Number(raw.cachedTokens) >= 0 ? Math.trunc(Number(raw.cachedTokens)) : 0,
     createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now,
@@ -251,6 +295,7 @@ async function persistSession(session) {
     system: session.system ?? null,
     messages: session.messages,
     attached_files: session.attached_files,
+    attached_stamps: session.attached_stamps || {},
     cachedTokens: Number(session.cachedTokens) || 0,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
@@ -265,41 +310,61 @@ async function persistSession(session) {
     await fsp.writeFile(fp, payload, "utf8");
     await fsp.unlink(tmp).catch(() => {});
   }
+  try {
+    sessionDiskMtimes.set(session.session_id, (await fsp.stat(fp)).mtimeMs);
+  } catch {
+    sessionDiskMtimes.delete(session.session_id);
+  }
 }
 
+// Returns the cached session unless its JSON on disk was changed (or deleted) by another server process / window.
 async function loadSession(sessionId) {
   const id = validateSessionId(sessionId);
-  if (sessions.has(id)) return sessions.get(id);
   const fp = sessionFilePath(id);
+  const cached = sessions.get(id) || null;
+  let st;
+  try {
+    st = await fsp.stat(fp);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      sessions.delete(id);
+      sessionDiskMtimes.delete(id);
+      return null;
+    }
+    return cached;
+  }
+  if (cached && sessionDiskMtimes.get(id) === st.mtimeMs) return cached;
   try {
     const raw = await fsp.readFile(fp, "utf8");
     const parsed = normalizeSessionRecord(JSON.parse(raw), id);
-    if (!parsed) return null;
+    if (!parsed) return cached;
     sessions.set(id, parsed);
+    sessionDiskMtimes.set(id, st.mtimeMs);
     return parsed;
   } catch {
-    return null;
+    return cached;
   }
 }
 
 async function loadAllSessions() {
+  const onDisk = new Set();
   try {
     const entries = await fsp.readdir(SESSIONS_DIR);
     for (const name of entries) {
       if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
       const id = name.slice(0, -5);
       if (!id || id.includes("..") || !SESSION_ID_RX.test(id)) continue;
-      if (sessions.has(id)) continue;
-      try {
-        const raw = await fsp.readFile(path.join(SESSIONS_DIR, name), "utf8");
-        const parsed = normalizeSessionRecord(JSON.parse(raw), id);
-        if (parsed) sessions.set(parsed.session_id, parsed);
-      } catch {
-        // skip unreadable session file
-      }
+      onDisk.add(id);
+      await loadSession(id).catch(() => null);
     }
   } catch {
     // SESSIONS_DIR may not exist yet
+  }
+  for (const id of [...sessions.keys()]) {
+    if (!onDisk.has(id)) {
+      sessions.delete(id);
+      sessionDiskMtimes.delete(id);
+    }
   }
   return [...sessions.values()].sort(
     (a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0)
@@ -314,6 +379,7 @@ async function clearSession(sessionId) {
     }
     existing.messages = [];
     existing.attached_files = [];
+    existing.attached_stamps = {};
     existing.cachedTokens = 0;
     existing.updatedAt = new Date().toISOString();
     sessions.set(existing.session_id, existing);
@@ -326,6 +392,7 @@ async function deleteSession(sessionId) {
   return withSessionLock(sessionId, async () => {
     const id = validateSessionId(sessionId);
     const hadMem = sessions.delete(id);
+    sessionDiskMtimes.delete(id);
     const fp = sessionFilePath(id);
     let hadDisk = false;
     try {
@@ -989,9 +1056,15 @@ function splitGlobRoot(pattern) {
   return { root: norm, relPattern: "" };
 }
 
-async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = []) {
+function fileStamp(st) {
+  return st ? `${st.size}:${Math.trunc(st.mtimeMs)}` : null;
+}
+
+// attachedStamps: { "<lowercase abs posix path>": "size:mtimeMs" } recorded when files were attached in earlier session turns.
+// A previously attached file whose stamp changed on disk is re-sent (labelled "updated") instead of being skipped as a stale duplicate.
+async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [], attachedStamps = null) {
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
-    return { userContent: prompt, attached: [], skipped: [], newlyAttached: [] };
+    return { userContent: prompt, attached: [], skipped: [], newlyAttached: [], stamps: {}, refreshedFiles: [] };
   }
   const candidates = [];
   const skipped = [];
@@ -1059,13 +1132,27 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
       skipped.push({ path: absPath, reason: "lockfile (use :start-end to inspect a slice)" });
       continue;
     }
-    candidates.push({ filePath: absPath, displayPath: filePath, start, end, fromWalk: false });
+    candidates.push({ filePath: absPath, displayPath: filePath, start, end, fromWalk: false, stamp: fileStamp(st) });
   }
 
   const seen = new Set();
   const attached = [];
   const newlyAttached = [];
+  const stamps = {};
+  const refreshedFiles = new Set();
   const parts = [`[Task Overview]\n${String(prompt || "").slice(0, 600)}`];
+  // Same-request overlap: a full file (or a wider range of it) passed alongside narrower slices makes the slices redundant.
+  const requestFullFiles = new Set();
+  const requestRangesByFile = new Map();
+  for (const c of candidates) {
+    const k = path.resolve(c.filePath).replace(/\\/g, "/").toLowerCase();
+    if (c.start === null) {
+      requestFullFiles.add(k);
+    } else {
+      if (!requestRangesByFile.has(k)) requestRangesByFile.set(k, []);
+      requestRangesByFile.get(k).push({ start: c.start, end: c.end });
+    }
+  }
 
   for (const item of candidates) {
     const normAbs = path.resolve(item.filePath).replace(/\\/g, "/");
@@ -1078,12 +1165,37 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
+    if (
+      item.start !== null &&
+      (requestFullFiles.has(fullFileKey) ||
+        (requestRangesByFile.get(fullFileKey) || []).some(
+          (r) => r.start <= item.start && item.end <= r.end && (r.start !== item.start || r.end !== item.end)
+        ))
+    ) {
+      skipped.push({ path: canonicalSpec, reason: "covered_by_wider_spec_in_request" });
+      continue;
+    }
+
+    let stamp = item.stamp || null;
+    if (!stamp) {
+      try {
+        stamp = fileStamp(await fsp.stat(item.filePath));
+      } catch {
+        stamp = null;
+      }
+    }
+    const storedStamp = attachedStamps ? attachedStamps[fullFileKey] : undefined;
+    const changedOnDisk = Boolean(storedStamp && stamp && storedStamp !== stamp);
+
     const coveredByExistingRange =
       item.start !== null &&
       item.end !== null &&
       (existingRangesByFile.get(fullFileKey) || []).some((r) => r.start <= item.start && item.end <= r.end);
 
-    if (existingAttachedKeys.has(canonicalKey) || existingAttachedKeys.has(fullFileKey) || coveredByExistingRange) {
+    if (
+      !changedOnDisk &&
+      (existingAttachedKeys.has(canonicalKey) || existingAttachedKeys.has(fullFileKey) || coveredByExistingRange)
+    ) {
       skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
       continue;
     }
@@ -1104,6 +1216,7 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
     }
     const content = buf.toString("utf8");
     const labelPath = item.displayPath || item.filePath;
+    const updatedTag = changedOnDisk ? ", UPDATED since earlier turn" : "";
     let block;
     let sliceBytes;
     let lineCount;
@@ -1116,32 +1229,36 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
         .slice(item.start - 1, item.end)
         .map((line, i) => `${item.start + i}: ${line}`)
         .join("\n");
-      block = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}) ===\n${slice}\n=== END FILE ===`;
+      block = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}${updatedTag}) ===\n${slice}\n=== END FILE ===`;
       sliceBytes = Buffer.byteLength(slice, "utf8");
       lineCount = Math.max(0, clampedEnd - item.start + 1);
       rangeStr = `${item.start}-${clampedEnd}`;
     } else {
-      block = `=== FILE: ${labelPath} ===\n${content}\n=== END FILE ===`;
+      block = `=== FILE: ${labelPath}${changedOnDisk ? " (UPDATED since earlier turn)" : ""} ===\n${content}\n=== END FILE ===`;
       sliceBytes = buf.length;
       lineCount = content === "" ? 0 : content.split(/\r?\n/).length;
     }
     parts.push(block);
     newlyAttached.push(canonicalSpec);
+    if (stamp) stamps[fullFileKey] = stamp;
+    if (changedOnDisk) refreshedFiles.add(fullFileKey);
     attached.push({
       path: labelPath,
       range: rangeStr,
       bytes: sliceBytes,
       lines: lineCount,
       estTokens: estimateTokens(block),
+      ...(changedOnDisk ? { updated: true } : {}),
     });
   }
 
+  const extra = { stamps, refreshedFiles: [...refreshedFiles] };
   if (attached.length === 0) {
-    return { userContent: prompt, attached, skipped, newlyAttached };
+    return { userContent: prompt, attached, skipped, newlyAttached, ...extra };
   }
 
   parts.push(`[Task Instructions]\n${prompt}`);
-  return { userContent: parts.join("\n\n"), attached, skipped, newlyAttached };
+  return { userContent: parts.join("\n\n"), attached, skipped, newlyAttached, ...extra };
 }
 
 function safeSliceUtf16(str, maxChars) {
@@ -1474,17 +1591,24 @@ function normalizeUsage(u) {
   const prompt = nonNegNum(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount);
   const completion = nonNegNum(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount);
   const cacheReadInput = nonNegNum(u.cache_read_input_tokens);
-  const cached = nonNegNum(
-    u.prompt_tokens_details?.cached_tokens ??
-      u.input_tokens_details?.cached_tokens ??
-      u.cached_tokens ??
-      u.prompt_cache_hit_tokens ??
-      u.cache_read_input_tokens ??
-      u.cachedContentTokenCount ??
-      u.cached_content_token_count ??
-      u.usageMetadata?.cachedContentTokenCount
-  );
-  if (prompt === null && completion === null && cacheReadInput === null && cached === null) return null;
+  const cacheCreationInput = nonNegNum(u.cache_creation_input_tokens);
+  // Gateways may report the same cache hit under several keys (often with a stale 0 in OpenAI-style details): take the max.
+  const cachedCandidates = [
+    u.prompt_tokens_details?.cached_tokens,
+    u.input_tokens_details?.cached_tokens,
+    u.cached_tokens,
+    u.prompt_cache_hit_tokens,
+    u.cache_read_input_tokens,
+    u.cachedContentTokenCount,
+    u.cached_content_token_count,
+    u.usageMetadata?.cachedContentTokenCount,
+  ]
+    .map(nonNegNum)
+    .filter((v) => v !== null);
+  const cached = cachedCandidates.length ? Math.max(...cachedCandidates) : null;
+  if (prompt === null && completion === null && cacheReadInput === null && cacheCreationInput === null && cached === null) {
+    return null;
+  }
   const reasoning = nonNegNum(
     u.completion_tokens_details?.reasoning_tokens ??
       u.output_tokens_details?.reasoning_tokens ??
@@ -1492,10 +1616,14 @@ function normalizeUsage(u) {
       u.thoughtsTokenCount ??
       u.thoughts_token_count
   );
-  const rawPromptTokens =
-    u.prompt_tokens === undefined && u.promptTokenCount === undefined && cacheReadInput !== null
-      ? (prompt ?? 0) + cacheReadInput
-      : (prompt ?? 0);
+  // Anthropic-style usage: input_tokens excludes both cache reads and cache writes.
+  const anthropicStyle =
+    u.prompt_tokens === undefined &&
+    u.promptTokenCount === undefined &&
+    (cacheReadInput !== null || cacheCreationInput !== null);
+  const rawPromptTokens = anthropicStyle
+    ? (prompt ?? 0) + (cacheReadInput ?? 0) + (cacheCreationInput ?? 0)
+    : (prompt ?? 0);
   const promptTokens = rawPromptTokens > 0 ? rawPromptTokens : (cached ?? 0);
   return {
     promptTokens,
@@ -1910,13 +2038,25 @@ async function prepareCall(args) {
   }
 
   const explicitModel = typeof args.model === "string" && args.model.trim() !== "" ? args.model.trim() : null;
-  const modelKey = explicitModel || existing?.model || config.defaultModel || Object.keys(models)[0];
+  const sessionWarnings = [];
+  let modelKey = explicitModel || existing?.model || config.defaultModel || Object.keys(models)[0];
+  // Session pinned to a model alias that was since renamed/deleted from gateways.json: re-pin to the default instead of failing every turn.
+  let repinSessionModel = false;
+  if (!explicitModel && existing?.model && !models[existing.model]) {
+    const replacement = config.defaultModel && models[config.defaultModel] ? config.defaultModel : Object.keys(models)[0];
+    if (replacement) {
+      sessionWarnings.push(
+        `Session "${sessionId}" model "${existing.model}" is no longer configured; switched to "${replacement}" (prefix-cache will miss once).`
+      );
+      modelKey = replacement;
+      repinSessionModel = true;
+    }
+  }
   const entry = models[modelKey];
   if (!entry) {
     throw new Error(`Unknown model "${modelKey}". Available: ${Object.keys(models).join(", ")}`);
   }
 
-  const sessionWarnings = [];
   let effectiveSystem = null;
   if (hasSessionId) {
     if (existing) {
@@ -1944,7 +2084,17 @@ async function prepareCall(args) {
 
   const priorAttached = existing ? existing.attached_files || [] : [];
   const priorMessages = existing ? existing.messages || [] : [];
-  const fileMeta = await resolveAndBuildUserContent(args.prompt, args.file_paths, priorAttached);
+  const fileMeta = await resolveAndBuildUserContent(
+    args.prompt,
+    args.file_paths,
+    priorAttached,
+    existing ? existing.attached_stamps || {} : null
+  );
+  if (hasSessionId && fileMeta.refreshedFiles?.length) {
+    sessionWarnings.push(
+      `Re-attached ${fileMeta.refreshedFiles.length} file(s) changed on disk since they were first sent in session "${sessionId}".`
+    );
+  }
 
   const messages = [];
   if (effectiveSystem) {
@@ -1968,19 +2118,31 @@ async function prepareCall(args) {
       effectiveSystem,
       userContent: fileMeta.userContent,
       newlyAttached: fileMeta.newlyAttached || [],
+      stamps: fileMeta.stamps || {},
+      refreshedFiles: fileMeta.refreshedFiles || [],
       historyCount: priorMessages.length,
       previouslyAttached: priorAttached.length,
       baseUpdatedAt: existing?.updatedAt || null,
     };
   }
 
-  return { config, models, modelKey, explicitModel: Boolean(explicitModel), entry, messages, fileMeta, plan, sessionMeta };
+  return {
+    config,
+    models,
+    modelKey,
+    explicitModel: Boolean(explicitModel) || repinSessionModel,
+    entry,
+    messages,
+    fileMeta,
+    plan,
+    sessionMeta,
+  };
 }
 
 async function commitSessionTurn(prepared, callRes) {
   if (!prepared?.sessionMeta) return null;
   const now = new Date().toISOString();
-  const { session_id, reset, effectiveSystem, userContent, newlyAttached } = prepared.sessionMeta;
+  const { session_id, reset, effectiveSystem, userContent, newlyAttached, stamps, refreshedFiles } = prepared.sessionMeta;
   const cleanAssistant = stripReasoningBlocks(callRes?._assistantContent ?? "");
   let session = reset ? null : await loadSession(session_id);
   // Avoid poisoning session history with an empty assistant turn (e.g. reasoning exhausted max_tokens).
@@ -1995,6 +2157,7 @@ async function commitSessionTurn(prepared, callRes) {
       system: effectiveSystem ?? null,
       messages: [],
       attached_files: [],
+      attached_stamps: {},
       cachedTokens: 0,
       createdAt: now,
       updatedAt: now,
@@ -2004,6 +2167,14 @@ async function commitSessionTurn(prepared, callRes) {
   }
   session.messages.push({ role: "user", content: userContent });
   session.messages.push({ role: "assistant", content: cleanAssistant });
+  // Files re-sent because they changed on disk: drop their stale specs so old ranges are not treated as current.
+  const refreshed = new Set(refreshedFiles || []);
+  if (refreshed.size > 0) {
+    session.attached_files = session.attached_files.filter(
+      (s) => !refreshed.has(parseFileSpec(String(s).replace(/\\/g, "/")).filePath.toLowerCase())
+    );
+  }
+  session.attached_stamps = { ...(session.attached_stamps || {}), ...(stamps || {}) };
   const existingKeys = new Set(session.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
   for (const fileEntry of newlyAttached) {
     const normEntry = String(fileEntry).replace(/\\/g, "/");
@@ -2472,6 +2643,7 @@ function startBackgroundJob(args, prepared, sessionId = null) {
     error: null,
     usage: null,
     promise: null,
+    sessionId: sessionId || null,
   };
   jobs.set(jobId, job);
   void persistJob(job);
@@ -2531,12 +2703,16 @@ async function runSyncAsk(args, opts = {}) {
       const prepared = await prepareCall(args);
       return { dryRun: true, report: formatDryRunReport(prepared) };
     }
-    return withSessionLock(sid, async () => {
-      const prepared = await prepareCall(args);
-      const result = await callExternalModel(args, { ...SYNC_OPTS, source: opts.source || "ask", prepared });
-      const session = await commitSessionTurn(prepared, result);
-      return { dryRun: false, result, session, prepared };
-    });
+    return withSessionLock(
+      sid,
+      async () => {
+        const prepared = await prepareCall(args);
+        const result = await callExternalModel(args, { ...SYNC_OPTS, source: opts.source || "ask", prepared });
+        const session = await commitSessionTurn(prepared, result);
+        return { dryRun: false, result, session, prepared };
+      },
+      { waitMs: SYNC_SESSION_LOCK_WAIT_MS, busyError: sessionBusyError }
+    );
   }
   const prepared = await prepareCall(args);
   if (args.dry_run === true) {
@@ -2801,6 +2977,7 @@ async function handleRequest(msg) {
           content: out.result.content,
           structuredContent: {
             reply: out.result._assistantContent ?? "",
+            committed: Boolean(String(out.result._assistantContent ?? "").trim()),
             usage: out.result._usage ?? null,
             session: out.session,
             sessions: list,
@@ -2871,6 +3048,7 @@ async function handleRequest(msg) {
             content: out.result.content,
             structuredContent: {
               session: out.session ? summarizeSession(out.session) : null,
+              committed: Boolean(String(out.result._assistantContent ?? "").trim()),
               usage: out.result._usage ?? null,
             },
           });

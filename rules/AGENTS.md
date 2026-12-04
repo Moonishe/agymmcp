@@ -15,7 +15,8 @@
 ## Rules
 - **Prefix-cached sessions (`session_id`)**: For any multi-turn review, iterative debugging, or follow-up questions on the same codebase/topic, reuse one stable `session_id` (e.g., `auth-audit`, `perf-pass-1`):
   - Keep `system` fixed on Turn 1 (subsequent turns ignore conflicting `system` edits to keep the server-side prefix byte-identical; pass `reset_session: true` only when intentionally starting over).
-  - Rely on automatic `attached_files` deduplication: files/line ranges attached on earlier turns are skipped automatically on follow-ups, so only pass newly needed `file_paths` slices.
+  - Rely on automatic `attached_files` deduplication: unchanged files/line ranges attached on earlier turns (including narrower sub-ranges) are skipped automatically on follow-ups, while files modified on disk since their earlier attachment are re-sent automatically with an `(UPDATED since earlier turn)` marker. Only pass newly needed or edited `file_paths` slices.
+  - Keep turns on the same `session_id` sequential (sync calls fail fast if another turn is in-flight on that session; async `start_external_task` calls queue behind it). Use distinct `session_id`s for parallel independent reviews.
   - Assistant `<reasoning>` blocks are stripped before persisting session history so follow-up turns stay compact while keeping the prefix clean.
   - Track `cachedTokens` via `manage_external_session({ action: "list" })` or the **Chats** tab in `open_external_models_panel`.
 - **Token-saving synergy with `agy-fast` & `agy-turbo`**:

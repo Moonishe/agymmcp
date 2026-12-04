@@ -409,5 +409,66 @@ describe("hooks/ask-guard.mjs", () => {
       env
     );
     assert.equal(dedupOut.decision, "allow");
+
+    // Narrower sub-range covered by an earlier attached wider range is skipped (matches server dedup)
+    await fsp.writeFile(
+      path.join(sessionsDir, "subrange-chat.json"),
+      JSON.stringify({
+        session_id: "subrange-chat",
+        model: "gpt-6.2-sol-free",
+        system: null,
+        messages: [{ role: "user", content: "Small" }],
+        attached_files: [`${normBigFile}:1-100`],
+        attached_stamps: {},
+        cachedTokens: 0,
+      })
+    );
+    const subRangeOut = runGuard(
+      "sync",
+      { session_id: "subrange-chat", prompt: "Follow-up", file_paths: [`${bigFile}:10-90`] },
+      env
+    );
+    assert.equal(subRangeOut.decision, "allow");
+
+    // Modified file on disk (stamp mismatch) is NOT skipped, so 9KB file properly trips 8KB *-free guard
+    await fsp.writeFile(
+      path.join(sessionsDir, "stale-stamp-chat.json"),
+      JSON.stringify({
+        session_id: "stale-stamp-chat",
+        model: "gpt-6.2-sol-free",
+        system: null,
+        messages: [{ role: "user", content: "Small" }],
+        attached_files: [normBigFile],
+        attached_stamps: { [normBigFile.toLowerCase()]: "1:1" },
+        cachedTokens: 0,
+      })
+    );
+    const staleStampOut = runGuard(
+      "sync",
+      { session_id: "stale-stamp-chat", prompt: "Re-check edited file", file_paths: [bigFile] },
+      env
+    );
+    assert.equal(staleStampOut.decision, "deny");
+    assert.match(staleStampOut.reason, /8000 B/);
+
+    // Session pointing to a deleted model alias falls back to config.defaultModel instead of silently bypassing limits
+    await fsp.writeFile(
+      path.join(sessionsDir, "deleted-model-chat.json"),
+      JSON.stringify({
+        session_id: "deleted-model-chat",
+        model: "no-longer-configured",
+        system: null,
+        messages: [{ role: "user", content: "Small" }],
+        attached_files: [],
+        cachedTokens: 0,
+      })
+    );
+    const deletedModelOut = runGuard(
+      "sync",
+      { session_id: "deleted-model-chat", prompt: "Follow-up", max_tokens: 1000 },
+      env
+    );
+    assert.equal(deletedModelOut.decision, "allow");
+    assert.equal(deletedModelOut.overwrite?.max_tokens, 32768);
   });
 });

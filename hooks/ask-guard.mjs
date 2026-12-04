@@ -188,13 +188,33 @@ function estimateDirBytes(
   return { bytes, fileCount };
 }
 
-function estimateAttachmentBytes(filePaths, alreadyAttached = []) {
+// Mirrors server dedup: skips specs already attached in the session (exact, full-file, or covered by a wider range)
+// unless the file changed on disk since it was attached (server re-sends it, so it must be counted).
+function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps = null) {
   if (!Array.isArray(filePaths)) return { bytes: 0, fileCount: 0 };
   const attachedSet = new Set(
     (Array.isArray(alreadyAttached) ? alreadyAttached : [])
       .map((s) => String(s || "").trim().replace(/\\/g, "/").toLowerCase())
       .filter(Boolean)
   );
+  const attachedRanges = new Map();
+  for (const key of attachedSet) {
+    const rm = /^(.+):(\d+)-(\d+)$/.exec(key);
+    if (!rm) continue;
+    if (!attachedRanges.has(rm[1])) attachedRanges.set(rm[1], []);
+    attachedRanges.get(rm[1]).push({ start: Number(rm[2]), end: Number(rm[3]) });
+  }
+  const stamps = attachedStamps && typeof attachedStamps === "object" ? attachedStamps : null;
+  const changedOnDisk = (filePath, normAbs) => {
+    const stored = stamps?.[normAbs];
+    if (typeof stored !== "string" || !stored) return false;
+    try {
+      const st = fs.statSync(filePath);
+      return `${st.size}:${Math.trunc(st.mtimeMs)}` !== stored;
+    } catch {
+      return false;
+    }
+  };
   let bytes = 0;
   let fileCount = 0;
   for (const spec of filePaths) {
@@ -205,8 +225,14 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = []) {
     if (attachedSet.size > 0 && (m || !/[*?[\]{}]/.test(filePath))) {
       try {
         const normAbs = path.resolve(filePath).replace(/\\/g, "/").toLowerCase();
-        const rangeKey = m ? `${normAbs}:${Math.max(1, Number(m[2]))}-${Math.max(1, Number(m[3]))}` : normAbs;
-        if (attachedSet.has(rangeKey) || attachedSet.has(normAbs)) {
+        const start = m ? Math.max(1, Number(m[2])) : null;
+        const end = m ? Math.max(start, Number(m[3])) : null;
+        const covered =
+          attachedSet.has(normAbs) ||
+          (m &&
+            (attachedSet.has(`${normAbs}:${start}-${end}`) ||
+              (attachedRanges.get(normAbs) || []).some((r) => r.start <= start && end <= r.end)));
+        if (covered && !changedOnDisk(filePath, normAbs)) {
           continue;
         }
       } catch {
@@ -379,7 +405,11 @@ async function main() {
   // Use JSON-serialized byte length so escaped newlines/quotes/backslashes near 8 KB don't slip past eide.pro limit.
   const promptBytes = typeof args.prompt === "string" ? Buffer.byteLength(JSON.stringify(args.prompt), "utf8") : 0;
   const systemBytes = effectiveSystem ? Buffer.byteLength(JSON.stringify(effectiveSystem), "utf8") : 0;
-  const attachEst = estimateAttachmentBytes(args.file_paths, existingSession?.attached_files);
+  const attachEst = estimateAttachmentBytes(
+    args.file_paths,
+    existingSession?.attached_files,
+    existingSession?.attached_stamps
+  );
   const fileCount = attachEst.fileCount;
   const attachBytes = attachEst.bytes;
   const wrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
@@ -389,7 +419,10 @@ async function main() {
   // Enforce gateway maxRequestBytes (e.g. 8 KB on eide.pro *-free) in BOTH sync and async modes
   const config = loadConfigSafe();
   const modelKey = config?.models
-    ? args.model || existingSession?.model || config.defaultModel || Object.keys(config.models)[0]
+    ? args.model ||
+      (existingSession?.model && config.models[existingSession.model] ? existingSession.model : "") ||
+      config.defaultModel ||
+      Object.keys(config.models)[0]
     : "";
   const entry = modelKey ? config?.models?.[modelKey] : null;
   if (entry?.maxRequestBytes && estRequestBytes > entry.maxRequestBytes) {

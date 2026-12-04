@@ -170,8 +170,10 @@ let chatConfirmDeleteId: string | null = null;
 let chatSending = false;
 let chatFeedback: { type: "ok" | "err"; text: string } | null = null;
 let chatDraftEffort: Effort | "" = "";
-let chatReplyDraft = "";
+let chatReplyDrafts: Record<string, string> = {};
 let chatNewDraft: { id: string; model: string; system: string; prompt: string } | null = null;
+let chatPrefixOpen = false;
+let chatRenderedKey = "";
 
 function esc(s: unknown): string {
   return String(s ?? "")
@@ -1061,6 +1063,24 @@ function renderChatViewer() {
       if (!sid || !prompt) return;
       void sendChatMessage({ session_id: sid, prompt, model, system: system || undefined, reasoning_effort: effort || undefined });
     });
+    // Keep unsent new-chat fields across re-renders (Refresh, send errors) instead of only capturing them on submit.
+    const syncNewDraft = () => {
+      chatNewDraft = {
+        id: (document.getElementById("c-new-id") as HTMLInputElement | null)?.value ?? draft.id,
+        model: (document.getElementById("c-new-model") as HTMLSelectElement | null)?.value ?? draft.model,
+        system: (document.getElementById("c-new-system") as HTMLTextAreaElement | null)?.value ?? draft.system,
+        prompt: (document.getElementById("c-new-prompt") as HTMLTextAreaElement | null)?.value ?? draft.prompt,
+      };
+    };
+    for (const fid of ["c-new-id", "c-new-model", "c-new-system", "c-new-prompt"]) {
+      document.getElementById(fid)?.addEventListener("input", syncNewDraft);
+    }
+    document.getElementById("c-new-prompt")?.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        (document.getElementById("new-chat-form") as HTMLFormElement | null)?.requestSubmit();
+      }
+    });
     return;
   }
 
@@ -1073,6 +1093,10 @@ function renderChatViewer() {
   const attachedFiles = detail?.attached_files || summary?.attached_files || [];
   const fixedSystem = detail?.system ?? summary?.system ?? null;
   const confirmingDelete = chatConfirmDeleteId === selectedSessionId;
+  // Preserve the reader's scroll position on re-renders that add no messages (polls, Clear/Delete toggles).
+  const renderKey = `${selectedSessionId}:${detail ? detail.messages.length : -1}`;
+  const prevBox = document.getElementById("chat-history-box");
+  const keepScrollTop = prevBox && renderKey === chatRenderedKey ? prevBox.scrollTop : null;
 
   el.innerHTML = `
     <div class="editor-head">
@@ -1100,7 +1124,7 @@ function renderChatViewer() {
 
     ${
       fixedSystem || attachedFiles.length
-        ? `<details class="chat-prefix-details">
+        ? `<details id="chat-prefix-details" class="chat-prefix-details" ${chatPrefixOpen ? "open" : ""}>
              <summary><span class="chevron" aria-hidden="true"></span><span>Cached Prefix Context${fixedSystem ? " · fixed system" : ""}${attachedFiles.length ? ` · ${attachedFiles.length} attached file(s)` : ""}</span></summary>
              <div class="chat-prefix-body">
                ${fixedSystem ? `<div><div class="muted">Fixed System Prompt</div><pre class="chat-pre-compact">${esc(fixedSystem)}</pre></div>` : ""}
@@ -1129,7 +1153,7 @@ function renderChatViewer() {
     </div>
 
     <form id="chat-send-form" class="chat-composer">
-      <textarea id="c-reply-prompt" rows="3" placeholder="Send a follow-up message in this prefix-cached session (Ctrl+Enter to send)..." ${chatSending ? "disabled" : ""} required>${esc(chatReplyDraft)}</textarea>
+      <textarea id="c-reply-prompt" rows="3" placeholder="Send a follow-up message in this prefix-cached session (Ctrl+Enter to send)..." ${chatSending ? "disabled" : ""} required>${esc(chatReplyDrafts[selectedSessionId] || "")}</textarea>
       <div class="chat-composer-bar">
         <div class="row-inline">
           <select id="c-reply-effort" aria-label="Reasoning effort" ${chatSending ? "disabled" : ""}>
@@ -1145,8 +1169,13 @@ function renderChatViewer() {
 
   const historyBox = document.getElementById("chat-history-box");
   if (historyBox) {
-    historyBox.scrollTop = historyBox.scrollHeight;
+    historyBox.scrollTop = keepScrollTop ?? historyBox.scrollHeight;
   }
+  chatRenderedKey = renderKey;
+  const prefixDetails = document.getElementById("chat-prefix-details") as HTMLDetailsElement | null;
+  prefixDetails?.addEventListener("toggle", () => {
+    chatPrefixOpen = prefixDetails.open;
+  });
 
   const sid = selectedSessionId;
   document.getElementById("btn-chat-reload")?.addEventListener("click", () => {
@@ -1169,6 +1198,9 @@ function renderChatViewer() {
   });
 
   const promptEl = document.getElementById("c-reply-prompt") as HTMLTextAreaElement | null;
+  promptEl?.addEventListener("input", () => {
+    chatReplyDrafts[sid] = promptEl.value;
+  });
   promptEl?.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
       ev.preventDefault();
@@ -1181,7 +1213,7 @@ function renderChatViewer() {
     const prompt = promptEl?.value.trim() || "";
     const effort = ((document.getElementById("c-reply-effort") as HTMLSelectElement)?.value || "") as Effort | "";
     chatDraftEffort = effort;
-    chatReplyDraft = prompt;
+    chatReplyDrafts[sid] = prompt;
     if (!prompt || chatSending) return;
     void sendChatMessage({ session_id: sid, prompt, reasoning_effort: effort || undefined });
   });
@@ -1223,6 +1255,17 @@ async function refreshSessions(loadDetail = false, fromPoll = false) {
     return;
   }
   if (loadDetail && selectedSessionId) {
+    // Poll: skip the history round-trip + re-render when the selected session has not changed.
+    const summary = sessionsList.find((s) => s.session_id === selectedSessionId);
+    if (
+      fromPoll &&
+      summary &&
+      selectedSessionDetail?.session_id === selectedSessionId &&
+      summary.updatedAt === selectedSessionDetail.updatedAt &&
+      summary.messageCount === selectedSessionDetail.messages.length
+    ) {
+      return;
+    }
     await loadSessionHistory(selectedSessionId);
   } else if (!fromPoll) {
     renderChatViewer();
@@ -1321,18 +1364,30 @@ async function sendChatMessage(params: {
       arguments: params,
     });
     const sc = res.structuredContent as
-      | { session?: SessionDetail; sessions?: SessionSummary[]; usage?: UsageRecord | null }
+      | {
+          session?: SessionDetail;
+          sessions?: SessionSummary[];
+          usage?: UsageRecord | null;
+          committed?: boolean;
+        }
       | undefined;
-    if (res.isError || !sc?.session) {
+    if (res.isError || !sc?.session || sc.committed === false) {
+      // Empty reply (e.g. reasoning exhausted max_tokens) is not persisted: keep the draft so the user can retry.
+      if (sc?.session) {
+        if (Array.isArray(sc.sessions)) sessionsList = sc.sessions;
+        selectedSessionId = sc.session.session_id;
+        selectedSessionDetail = sc.session;
+      }
       chatFeedback = {
         type: "err",
-        text: res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to send message",
+        text: res.content?.[0]?.type === "text" ? res.content[0].text.slice(0, 400) : "Failed to send message",
       };
     } else {
       if (Array.isArray(sc.sessions)) sessionsList = sc.sessions;
       selectedSessionId = sc.session.session_id;
       selectedSessionDetail = sc.session;
-      chatReplyDraft = "";
+      delete chatReplyDrafts[params.session_id];
+      delete chatReplyDrafts[sc.session.session_id];
       chatNewDraft = null;
       const cached = sc.usage?.cachedTokens ? ` (${fmtTok(sc.usage.cachedTokens)} cached)` : "";
       chatFeedback = { type: "ok", text: `Reply received${cached}` };
