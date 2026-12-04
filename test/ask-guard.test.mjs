@@ -24,23 +24,47 @@ describe("hooks/ask-guard.mjs", () => {
   let tmpDir;
   let configPath;
   let sampleDir;
+  let multiFileDir;
 
   before(async () => {
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-test-"));
     configPath = path.join(tmpDir, "gateways.json");
     sampleDir = path.join(tmpDir, "proj");
     await fsp.mkdir(path.join(sampleDir, "node_modules"), { recursive: true });
+    await fsp.mkdir(path.join(sampleDir, ".idea"), { recursive: true });
+    await fsp.mkdir(path.join(sampleDir, ".vscode"), { recursive: true });
     await fsp.writeFile(path.join(sampleDir, "big.ts"), "x".repeat(9000));
     await fsp.writeFile(path.join(sampleDir, "node_modules", "huge.js"), "y".repeat(50000));
+    await fsp.writeFile(path.join(sampleDir, ".idea", "workspace.xml"), "i".repeat(50000));
+    await fsp.writeFile(path.join(sampleDir, ".vscode", "settings.json"), "v".repeat(50000));
     await fsp.writeFile(path.join(sampleDir, "package-lock.json"), "z".repeat(50000));
+    await fsp.writeFile(path.join(sampleDir, "logo.png"), Buffer.alloc(50000, 0x89));
+    await fsp.writeFile(path.join(sampleDir, "bundle.min.js"), "m".repeat(50000));
+
+    multiFileDir = path.join(tmpDir, "many-small");
+    await fsp.mkdir(multiFileDir, { recursive: true });
+    for (let i = 0; i < 10; i++) {
+      await fsp.writeFile(path.join(multiFileDir, `f${i}.ts`), `const a = "line\\n";\n`.repeat(35));
+    }
 
     await fsp.writeFile(
       configPath,
       JSON.stringify({
         defaultModel: "gpt-6.2-sol",
+        defaultReasoningEffort: "high",
         models: {
           "gpt-6.2-sol": { baseUrl: "https://gateway.hexide.fun/v1", apiKey: "k" },
           "gpt-6.2-sol-free": { baseUrl: "https://eide.pro/v1", apiKey: "k", maxRequestBytes: 8000 },
+          "gpt-xhigh-default": {
+            baseUrl: "https://gateway.hexide.fun/v1",
+            apiKey: "k",
+            defaultReasoningEffort: "xhigh",
+          },
+          "gpt-low-default": {
+            baseUrl: "https://gateway.hexide.fun/v1",
+            apiKey: "k",
+            defaultReasoningEffort: "low",
+          },
         },
       })
     );
@@ -104,17 +128,33 @@ describe("hooks/ask-guard.mjs", () => {
       { EXTERNAL_MODELS_CONFIG_PATH: configPath }
     );
     assert.equal(out.decision, "deny");
-    assert.match(out.reason, /adaptive wait_seconds: 95/);
+    assert.match(out.reason, /adaptive wait_seconds: 135/);
   });
 
-  it("enforces max_tokens floors and skips floor on low effort", () => {
-    const coerced = runGuard(
+  it("enforces max_tokens floors for medium/high/xhigh and skips floor on low effort", () => {
+    const xhigh = runGuard(
       "async",
       { model: "gpt-6.2-sol", prompt: "hi", reasoning_effort: "xhigh", max_tokens: "4096" },
       { EXTERNAL_MODELS_CONFIG_PATH: configPath }
     );
-    assert.equal(coerced.decision, "allow");
-    assert.equal(coerced.overwrite.max_tokens, 32768);
+    assert.equal(xhigh.decision, "allow");
+    assert.equal(xhigh.overwrite.max_tokens, 65536);
+
+    const high = runGuard(
+      "async",
+      { model: "gpt-6.2-sol", prompt: "hi", reasoning_effort: "high", max_tokens: 16384 },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(high.decision, "allow");
+    assert.equal(high.overwrite.max_tokens, 32768);
+
+    const medium = runGuard(
+      "async",
+      { model: "gpt-6.2-sol", prompt: "hi", reasoning_effort: "medium", max_tokens: 4096 },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(medium.decision, "allow");
+    assert.equal(medium.overwrite.max_tokens, 16384);
 
     const low = runGuard(
       "async",
@@ -123,5 +163,251 @@ describe("hooks/ask-guard.mjs", () => {
     );
     assert.equal(low.decision, "allow");
     assert.equal(low.overwrite.max_tokens, 512);
+  });
+
+  it("resolves omitted reasoning_effort from entry and config defaults for max_tokens floors", () => {
+    // Inherits config.defaultReasoningEffort = "high" -> floor 32768
+    const fromConfig = runGuard(
+      "async",
+      { model: "gpt-6.2-sol", prompt: "hi", max_tokens: 8192 },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(fromConfig.decision, "allow");
+    assert.equal(fromConfig.overwrite.max_tokens, 32768);
+
+    // Inherits entry.defaultReasoningEffort = "xhigh" -> floor 65536
+    const fromEntry = runGuard(
+      "async",
+      { model: "gpt-xhigh-default", prompt: "hi", max_tokens: 16384 },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(fromEntry.decision, "allow");
+    assert.equal(fromEntry.overwrite.max_tokens, 65536);
+
+    // Inherits entry.defaultReasoningEffort = "low" -> skips floor
+    const lowEntry = runGuard(
+      "async",
+      { model: "gpt-low-default", prompt: "hi", max_tokens: 512 },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(lowEntry.decision, "allow");
+    assert.equal(lowEntry.overwrite, undefined);
+  });
+
+  it("catches 7.5-7.9KB payloads near 8KB *-free boundary via JSON escaping and directory file counts", () => {
+    // 7.5KB raw prompt with newlines expands past 8KB when JSON-serialized
+    const escapedPrompt = runGuard(
+      "async",
+      { model: "gpt-6.2-sol-free", prompt: "a\n".repeat(3750) },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(escapedPrompt.decision, "deny");
+    assert.match(escapedPrompt.reason, /8000 B/);
+
+    // 7.8KB plain prompt + JSON request envelope exceeds 8KB
+    const tightPrompt = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol-free", prompt: "A".repeat(7800) },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(tightPrompt.decision, "deny");
+
+    // 10 small files (~7KB raw) in a directory exceed 8KB once JSON escaping + per-file wrappers are counted
+    const dirOut = runGuard(
+      "async",
+      { model: "gpt-6.2-sol-free", prompt: "review", file_paths: [multiFileDir] },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(dirOut.decision, "deny");
+
+    // Small prompt (< 4KB) is still allowed on *-free
+    const smallOut = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol-free", prompt: "A".repeat(3500) },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(smallOut.decision, "allow");
+  });
+
+  it("auto-enables wait_seconds: 120 in poll mode when omitted, coerces/clamps strings, and preserves explicit 0", () => {
+    const omitted = runGuard("poll", { job_id: "abc12345" });
+    assert.deepEqual(omitted, { decision: "allow", overwrite: { wait_seconds: 120 } });
+
+    const explicitZero = runGuard("poll", { job_id: "abc12345", wait_seconds: 0 });
+    assert.deepEqual(explicitZero, { decision: "allow" });
+
+    const explicitCustom = runGuard("poll", { job_ids: ["a", "b"], wait_seconds: 60 });
+    assert.deepEqual(explicitCustom, { decision: "allow" });
+
+    const stringWait = runGuard("poll", { job_id: "abc12345", wait_seconds: "120" });
+    assert.deepEqual(stringWait, { decision: "allow", overwrite: { wait_seconds: 120 } });
+
+    const overMax = runGuard("poll", { job_id: "abc12345", wait_seconds: 300 });
+    assert.deepEqual(overMax, { decision: "allow", overwrite: { wait_seconds: 150 } });
+  });
+
+  it("denies one-shot schedule() polling external-models jobs (including real 84c7dee9 patterns) while allowing unrelated timers and crons", async () => {
+    const jobsDir = path.join(tmpDir, "jobs");
+    await fsp.mkdir(jobsDir, { recursive: true });
+    await fsp.writeFile(path.join(jobsDir, "deadbeef.json"), JSON.stringify({ id: "deadbeef", status: "running" }));
+    const env = { EXTERNAL_MODELS_CONFIG_PATH: configPath, EXTERNAL_MODELS_JOBS_DIR: jobsDir };
+
+    const blockedPrompts = [
+      "Call get_external_task for job_id abc12345",
+      "Poll subq-savant-1.4 (183a7d1f) audit progress",
+      "Poll Batch A (174845f8).",
+      "Poll Batch A (gpt-6.2-astra xhigh).",
+      "Poll gemini-4-neon Rust diff review (514f274c)",
+      "Check status of deadbeef",
+      "Проверить задачу gpt-6.2-sol",
+    ];
+    for (const Prompt of blockedPrompts) {
+      const res = runGuard("schedule", { DurationSeconds: 60, Prompt }, env);
+      assert.equal(res.decision, "deny", `Expected deny for prompt: ${Prompt}`);
+      assert.match(res.reason, /get_external_task/);
+    }
+
+    const normalTimer = runGuard("schedule", { DurationSeconds: 60, Prompt: "Remind the user to take a break" }, env);
+    assert.deepEqual(normalTimer, { decision: "allow" });
+
+    const buildTimer = runGuard("schedule", { DurationSeconds: 60, Prompt: "Check local build output" }, env);
+    assert.deepEqual(buildTimer, { decision: "allow" });
+
+    const cronJob = runGuard(
+      "schedule",
+      { CronExpression: "0 9 * * *", Prompt: "Check external-models usage summary" },
+      env
+    );
+    assert.deepEqual(cronJob, { decision: "allow" });
+  });
+
+  it("ignores .idea/.vscode during walks and skips directly-passed HARD_IGNORED_ROOT_DIRS", () => {
+    // sampleDir contains 50KB in .idea and 50KB in .vscode; still allowed in paid sync (<40KB)
+    const walkOut = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol", prompt: "review", file_paths: [sampleDir] },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(walkOut.decision, "allow");
+
+    // Passing node_modules directly is skipped instead of counting its 50KB file
+    const directIgnored = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol-free", prompt: "review", file_paths: [path.join(sampleDir, "node_modules")] },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(directIgnored.decision, "allow");
+  });
+
+  it("estimates glob matches accurately so large globs cannot bypass the 40KB sync deny", async () => {
+    const globDir = path.join(tmpDir, "glob-proj");
+    await fsp.mkdir(globDir, { recursive: true });
+    await fsp.writeFile(path.join(globDir, "a.ts"), "a".repeat(22_000));
+    await fsp.writeFile(path.join(globDir, "b.ts"), "b".repeat(22_000));
+    await fsp.writeFile(path.join(globDir, "small.txt"), "hello world");
+
+    const bigGlob = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol", prompt: "review", file_paths: [path.join(globDir, "*.ts")] },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(bigGlob.decision, "deny");
+    assert.match(bigGlob.reason, /start_external_task/);
+
+    const smallGlob = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol-free", prompt: "review", file_paths: [path.join(globDir, "*.txt")] },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(smallGlob.decision, "allow");
+  });
+
+  it("coerces non-positive string max_tokens on low effort to a positive integer", () => {
+    const zeroStr = runGuard(
+      "async",
+      { model: "gpt-6.2-sol", prompt: "hi", reasoning_effort: "low", max_tokens: "0" },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(zeroStr.decision, "allow");
+    assert.equal(typeof zeroStr.overwrite?.max_tokens, "number");
+    assert.ok(zeroStr.overwrite.max_tokens > 0);
+
+    const negStr = runGuard(
+      "async",
+      { model: "gpt-low-default", prompt: "hi", max_tokens: "-10" },
+      { EXTERNAL_MODELS_CONFIG_PATH: configPath }
+    );
+    assert.equal(negStr.decision, "allow");
+    assert.equal(typeof negStr.overwrite?.max_tokens, "number");
+    assert.ok(negStr.overwrite.max_tokens > 0);
+  });
+
+  it("accounts for existing session history against 8KB *-free limit, respects reset_session, and skips already-attached files", async () => {
+    const sessionsDir = path.join(tmpDir, "sessions");
+    await fsp.mkdir(sessionsDir, { recursive: true });
+    const bigFile = path.join(sampleDir, "big.ts");
+    const normBigFile = path.resolve(bigFile).replace(/\\/g, "/");
+
+    // Existing *-free session already holds ~6KB of history
+    await fsp.writeFile(
+      path.join(sessionsDir, "free-chat.json"),
+      JSON.stringify({
+        session_id: "free-chat",
+        model: "gpt-6.2-sol-free",
+        system: "Short sys",
+        messages: [
+          { role: "user", content: "U".repeat(3000) },
+          { role: "assistant", content: "A".repeat(3000) },
+        ],
+        attached_files: [],
+        cachedTokens: 0,
+      })
+    );
+
+    const env = { EXTERNAL_MODELS_CONFIG_PATH: configPath, EXTERNAL_MODELS_SESSIONS_DIR: sessionsDir };
+
+    // Follow-up omitting model inherits gpt-6.2-sol-free and 6KB + 2.5KB > 8KB -> denied
+    const overLimit = runGuard(
+      "sync",
+      { session_id: "free-chat", prompt: "P".repeat(2500) },
+      env
+    );
+    assert.equal(overLimit.decision, "deny");
+    assert.match(overLimit.reason, /8000 B/);
+
+    // Small follow-up (6KB + 500B < 8KB) -> allowed
+    const underLimit = runGuard(
+      "sync",
+      { session_id: "free-chat", prompt: "Short follow-up" },
+      env
+    );
+    assert.equal(underLimit.decision, "allow");
+
+    // reset_session: true ignores prior 6KB history -> 2.5KB prompt allowed on *-free
+    const resetOut = runGuard(
+      "sync",
+      { session_id: "free-chat", reset_session: true, model: "gpt-6.2-sol-free", prompt: "P".repeat(2500) },
+      env
+    );
+    assert.equal(resetOut.decision, "allow");
+
+    // Already-attached 9KB file in session is skipped so it doesn't falsely trip 8KB *-free guard
+    await fsp.writeFile(
+      path.join(sessionsDir, "dedup-chat.json"),
+      JSON.stringify({
+        session_id: "dedup-chat",
+        model: "gpt-6.2-sol-free",
+        system: null,
+        messages: [{ role: "user", content: "Small" }],
+        attached_files: [normBigFile],
+        cachedTokens: 0,
+      })
+    );
+    const dedupOut = runGuard(
+      "sync",
+      { session_id: "dedup-chat", prompt: "Follow-up", file_paths: [bigFile] },
+      env
+    );
+    assert.equal(dedupOut.decision, "allow");
   });
 });

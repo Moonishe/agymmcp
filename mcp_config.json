@@ -15,10 +15,10 @@
         "get_external_task": {
           "eager": true
         },
-        "wait_external_tasks": {
+        "list_external_models": {
           "eager": true
         },
-        "list_external_models": {
+        "manage_external_session": {
           "eager": true
         },
         "open_external_models_panel": {

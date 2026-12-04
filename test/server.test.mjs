@@ -8,6 +8,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_START_WAIT_SECONDS, fetchWithRetries, getAsyncDispatcher } from "../dist/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -104,6 +105,7 @@ describe("external-models MCP server (P1–P5)", () => {
     await fsp.writeFile(path.join(fixturesDir, ".git", "HEAD"), "ref: refs/heads/main\n");
 
     // Local mock OpenAI-compatible SSE gateway
+    const promptAttemptCounts = new Map();
     mockServer = http.createServer((req, res) => {
       let body = "";
       req.on("data", (c) => {
@@ -111,8 +113,16 @@ describe("external-models MCP server (P1–P5)", () => {
       });
       req.on("end", async () => {
         const parsed = JSON.parse(body || "{}");
-        mockHits.push({ url: req.url, model: parsed.model, hasStreamOpts: Boolean(parsed.stream_options) });
+        mockHits.push({
+          url: req.url,
+          model: parsed.model,
+          hasStreamOpts: Boolean(parsed.stream_options),
+          messages: parsed.messages || [],
+        });
         const promptText = String(parsed.messages?.[parsed.messages.length - 1]?.content || "");
+        const hitKey = `${parsed.model}|${promptText.slice(0, 64)}`;
+        const attemptNum = (promptAttemptCounts.get(hitKey) || 0) + 1;
+        promptAttemptCounts.set(hitKey, attemptNum);
 
         // Simulate stream_options rejection on "no-stream-opts" model
         if (parsed.model === "no-stream-opts" && parsed.stream_options) {
@@ -121,10 +131,84 @@ describe("external-models MCP server (P1–P5)", () => {
           return;
         }
 
+        // Simulate slow empty SSE for catch-path retry cap test
+        if (req.url === "/slow-empty-sse") {
+          await new Promise((r) => setTimeout(r, 80));
+          res.writeHead(200, { "Content-Type": "TEXT/EVENT-STREAM" });
+          res.end("data: [DONE]\n");
+          return;
+        }
+
+        // Simulate multi-hop BFS sibling fallback: bfs-a -> ["bfs-b", "bfs-c"], bfs-b -> ["bfs-d"]; a/b/d fail, c succeeds
+        if (promptText.includes("__BFS_SIBLING__") && ["bfs-a", "bfs-b", "bfs-d"].includes(parsed.model)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: `${parsed.model} unavailable` } }));
+          return;
+        }
+
+        // Simulate Cloudflare 524 once then succeed
+        if (promptText.includes("__524_ONCE__") && attemptNum === 1) {
+          res.writeHead(524, { "Content-Type": "text/html" });
+          res.end("<html><head><title>524: A timeout occurred</title></head><body>cf 524</body></html>");
+          return;
+        }
+
+        // Simulate always 524 on chain-primary
+        if (parsed.model === "chain-primary" && promptText.includes("__524_ALWAYS__")) {
+          res.writeHead(524, { "Content-Type": "text/html" });
+          res.end("<html><head><title>524: A timeout occurred</title></head><body>cf 524</body></html>");
+          return;
+        }
+
+        // Simulate empty SSE stream (0 content, no finish_reason) once then succeed
+        if (promptText.includes("__EMPTY_SSE_ONCE__") && attemptNum === 1) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end("data: [DONE]\n");
+          return;
+        }
+
+        // Simulate non-transient 4xx in-band SSE chunk.error
+        if (promptText.includes("__SSE_400_ERR__")) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(
+            `data: ${JSON.stringify({
+              error: { code: 400, type: "invalid_request_error", message: "Invalid prompt format" },
+            })}\n`
+          );
+          return;
+        }
+
+        // Simulate HTTP 402/401/403 provider-level auth/billing failures for deadProviders skip tests
+        if (
+          (parsed.model === "p8-primary" || parsed.model === "p8-diffkey-1") &&
+          promptText.includes("__FORCE_402__")
+        ) {
+          res.writeHead(402, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Insufficient balance" } }));
+          return;
+        }
+        if (parsed.model === "p8-chain-1" && promptText.includes("__FORCE_401__")) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+          return;
+        }
+        if (parsed.model === "p8-dead-only" && promptText.includes("__FORCE_403__")) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Account forbidden" } }));
+          return;
+        }
+
         // Simulate failing model
         if (parsed.model === "broken-model" || promptText.includes("__FORCE_500__")) {
           res.writeHead(500, { "Content-Type": "text/html" });
           res.end("<html><head><title>500 Internal Server Error</title></head><body>boom</body></html>");
+          return;
+        }
+
+        // Simulate Cloudflare 524 origin timeout
+        if (promptText.includes("__FORCE_524__")) {
+          res.writeHead(524, { "Content-Type": "text/html" });
+          res.end("<!DOCTYPE html><html><head><title>524: A timeout occurred</title></head><body>cf</body></html>");
           return;
         }
 
@@ -166,6 +250,7 @@ describe("external-models MCP server (P1–P5)", () => {
 
         // Simulate large > 10 KB response for spill testing
         let reply = "OK";
+        let reasoningDelta = "";
         let usage = {
           prompt_tokens: 10_000,
           completion_tokens: 1_000,
@@ -178,13 +263,67 @@ describe("external-models MCP server (P1–P5)", () => {
         } else if (promptText.includes("__TIER_272K__")) {
           usage = { prompt_tokens: 300_000, completion_tokens: 10_000 };
           reply = "Tiered reply";
+        } else if (promptText.includes("__WITH_REASONING__")) {
+          reasoningDelta = "Internal chain of thought";
+          reply = "<reasoning>Inline model thought</reasoning>\n\nClean final answer";
+        } else if (promptText.includes("__CACHE_READ_ANTHROPIC__")) {
+          usage = { input_tokens: 500, cache_read_input_tokens: 3_500, output_tokens: 200 };
+          reply = "Anthropic cache reply";
+        } else if (promptText.includes("__GEMINI_USAGE__")) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              model: parsed.model,
+              choices: [{ delta: { content: "Gemini cache reply" }, finish_reason: "stop" }],
+            })}\n`
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              model: parsed.model,
+              choices: [],
+              usageMetadata: {
+                promptTokenCount: 4_000,
+                candidatesTokenCount: 300,
+                cachedContentTokenCount: 2_800,
+                thoughtsTokenCount: 150,
+              },
+            })}\n`
+          );
+          res.end("data: [DONE]\n");
+          return;
+        } else if (promptText.includes("__DEEPSEEK_USAGE__")) {
+          usage = { prompt_tokens: 3_000, completion_tokens: 150, prompt_cache_hit_tokens: 1_800 };
+          reply = "DeepSeek cache reply";
+        } else if (promptText.includes("__EMPTY_LENGTH__")) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              model: parsed.model,
+              choices: [{ delta: { content: "", reasoning: "Exhausted reasoning budget" }, finish_reason: "length" }],
+            })}\n`
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              model: parsed.model,
+              choices: [],
+              usage: { prompt_tokens: 1_000, completion_tokens: 16_384 },
+            })}\n`
+          );
+          res.end("data: [DONE]\n");
+          return;
+        }
+        if (parsed.model === "neon-403-primary" && promptText.includes("__FORCE_403_ET4105__")) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "ET-4105", message: "Forbidden ET-4105 on hexide" } }));
+          return;
         }
 
         res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const deltaObj = reasoningDelta ? { content: reply, reasoning: reasoningDelta } : { content: reply };
         res.write(
           `data: ${JSON.stringify({
             model: parsed.model,
-            choices: [{ delta: { content: reply }, finish_reason: "stop" }],
+            choices: [{ delta: deltaObj, finish_reason: "stop" }],
           })}\n`
         );
         res.write(`data: ${JSON.stringify({ model: parsed.model, choices: [], usage })}\n`);
@@ -340,6 +479,30 @@ describe("external-models MCP server (P1–P5)", () => {
       assert.match(waitedJson.next_step, /get_external_task/);
     }
     await client.callTool("get_external_task", { job_ids: [j2.job_id], wait_seconds: 5 });
+
+    // get_external_task defaults to long-poll (120s) when wait_seconds is omitted, while wait_seconds: 0 peeks immediately
+    const slow3 = await client.callTool("start_external_task", {
+      model: "gpt-6.2-sol",
+      prompt: "__SLOW__ default_longpoll",
+      wait_seconds: 0,
+    });
+    const j3 = JSON.parse(slow3.result.content[0].text);
+    const peek = await client.callTool("get_external_task", { job_id: j3.job_id, wait_seconds: 0 });
+    assert.equal(JSON.parse(peek.result.content[0].text).status, "running");
+    const waitedDefault = await client.callTool("get_external_task", { job_id: j3.job_id });
+    assert.ok(!waitedDefault.result.isError);
+    assert.match(waitedDefault.result.content[0].text, /^OK/);
+
+    // Cloudflare 524 retries at most once (2 total hits) and returns actionable TTFB hint
+    const hitsBefore524 = mockHits.length;
+    const cf524 = await client.callTool("ask_external_model", {
+      model: "gpt-6.2-sol",
+      prompt: `__FORCE_524__ ${"C".repeat(9000)}`,
+    });
+    assert.equal(cf524.result.isError, true);
+    assert.match(cf524.result.content[0].text, /Gateway HTTP 524/);
+    assert.match(cf524.result.content[0].text, /Cloudflare ~100s TTFB timeout/);
+    assert.equal(mockHits.length - hitsBefore524, 2, "HTTP 524 should retry at most once");
   });
 
   it("P2 + fixes: SSE EOF flush without trailing newline, tiered cost, stream_options retry, missingUsage bucket", async () => {
@@ -545,5 +708,834 @@ describe("external-models MCP server (P1–P5)", () => {
     }
     const gitignore = await fsp.readFile(path.join(ROOT, ".gitignore"), "utf8");
     assert.match(gitignore, /dist\/gateways\.json/);
+  });
+
+  it("P6: 524 retry/cap, array fallbackModel >8KB chain, empty SSE retry, non-retryable 4xx SSE, max_tokens floor & headroom clamp, collectJobs any, app_save_model partial preserve, server_started_at", async () => {
+    // 1. list_external_models exposes server_started_at
+    const listed = await client.callTool("list_external_models");
+    const listedModels = JSON.parse(listed.result.content[0].text);
+    assert.ok(listedModels[0].server_started_at);
+    assert.ok(Number.isFinite(Date.parse(listedModels[0].server_started_at)));
+    assert.equal(listed.result.structuredContent.server_started_at, listedModels[0].server_started_at);
+
+    // 2. app_save_model supports array fallbackModel & preserves fields on partial update
+    const createdChain = await client.callTool("app_save_model", {
+      alias: "chain-primary",
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      apiKey: "test-chain-key",
+      contextWindow: 1000000,
+      defaultMaxTokens: 64000,
+      defaultReasoningEffort: "high",
+      fallbackModel: ["gpt-6.2-sol-free", "gpt-6.2-sol"],
+      description: "Primary with array fallback chain",
+    });
+    assert.ok(!createdChain.result.isError);
+    assert.deepEqual(createdChain.result.structuredContent.models["chain-primary"].fallbackModel, [
+      "gpt-6.2-sol-free",
+      "gpt-6.2-sol",
+    ]);
+
+    // Partial update: omit contextWindow, defaultMaxTokens, defaultReasoningEffort, fallbackModel, description
+    const partialUpdate = await client.callTool("app_save_model", {
+      alias: "chain-primary",
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+    });
+    assert.ok(!partialUpdate.result.isError);
+    const preserved = partialUpdate.result.structuredContent.models["chain-primary"];
+    assert.equal(preserved.contextWindow, 1000000);
+    assert.equal(preserved.defaultMaxTokens, 64000);
+    assert.equal(preserved.defaultReasoningEffort, "high");
+    assert.deepEqual(preserved.fallbackModel, ["gpt-6.2-sol-free", "gpt-6.2-sol"]);
+    assert.equal(preserved.description, "Primary with array fallback chain");
+
+    // 3. Cloudflare 524 retries once and succeeds
+    const hitsBefore524 = mockHits.length;
+    const cf524Once = await client.callTool("ask_external_model", {
+      model: "gpt-6.2-sol",
+      prompt: "__524_ONCE__ test",
+    });
+    assert.ok(!cf524Once.result.isError);
+    assert.match(cf524Once.result.content[0].text, /^OK/);
+    assert.equal(mockHits.slice(hitsBefore524).filter((h) => h.model === "gpt-6.2-sol").length, 2);
+
+    // 4. Persistent 524 on >8KB payload caps retries at 1 (2 attempts) and skips 8KB free hop to gpt-6.2-sol
+    const hitsBeforeChain = mockHits.length;
+    const chainRes = await client.callTool("start_external_task", {
+      model: "chain-primary",
+      prompt: `__524_ALWAYS__ ${"X".repeat(9000)}`,
+      wait_seconds: 10,
+    });
+    assert.ok(!chainRes.result.isError);
+    assert.match(chainRes.result.content[0].text, /\[Fallback: chain-primary:.*used gpt-6\.2-sol\]/);
+    const chainHits = mockHits.slice(hitsBeforeChain);
+    assert.equal(
+      chainHits.filter((h) => h.model === "chain-primary").length,
+      2,
+      "524 must be capped to at most 1 retry (2 total attempts) before falling back"
+    );
+    assert.equal(
+      chainHits.filter((h) => h.model === "gpt-6.2-sol-free").length,
+      0,
+      "Unviable 8KB free hop must be skipped in array fallback chain"
+    );
+    assert.equal(chainHits.filter((h) => h.model === "gpt-6.2-sol").length, 1);
+
+    // 5. Empty SSE stream (0 content, no finish_reason) is retried and succeeds
+    const hitsBeforeEmpty = mockHits.length;
+    const emptySseRes = await client.callTool("ask_external_model", {
+      model: "gpt-6.2-sol",
+      prompt: "__EMPTY_SSE_ONCE__ test",
+    });
+    assert.ok(!emptySseRes.result.isError);
+    assert.match(emptySseRes.result.content[0].text, /^OK/);
+    assert.equal(mockHits.slice(hitsBeforeEmpty).filter((h) => h.model === "gpt-6.2-sol").length, 2);
+
+    // 6. Non-transient 4xx in-band SSE chunk.error is NOT retried
+    const hitsBefore400 = mockHits.length;
+    const sse400Res = await client.callTool("ask_external_model", {
+      model: "broken-model",
+      prompt: "__SSE_400_ERR__ test",
+    });
+    assert.equal(sse400Res.result.isError, true);
+    assert.match(sse400Res.result.content[0].text, /Invalid prompt format/);
+    assert.equal(
+      mockHits.slice(hitsBefore400).filter((h) => h.model === "broken-model").length,
+      1,
+      "Non-transient 4xx in-band SSE error must not be retried"
+    );
+
+    // 7. max_tokens floor (32768 for high, 65536 for xhigh, unchanged for low) & tight contextWindow headroom clamp
+    const highFloor = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "gpt-6.2-sol",
+          prompt: "floor high",
+          reasoning_effort: "high",
+          max_tokens: 4096,
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(highFloor.effective_max_tokens, 32768);
+
+    const xhighFloor = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "gpt-6.2-sol",
+          prompt: "floor xhigh",
+          reasoning_effort: "xhigh",
+          max_tokens: 4096,
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(xhighFloor.effective_max_tokens, 65536);
+
+    const lowNoFloor = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "gpt-6.2-sol",
+          prompt: "floor low",
+          reasoning_effort: "low",
+          max_tokens: 512,
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(lowNoFloor.effective_max_tokens, 512);
+
+    // Tight contextWindow where 0 < headroom <= 4096 (contextWindow=5000, prompt ~100 tok => headroom ~2850 <= 4096)
+    await client.callTool("app_save_model", {
+      alias: "tight-headroom",
+      baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+      apiKey: "test-tight",
+      contextWindow: 5000,
+    });
+    const tightPlan = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "tight-headroom",
+          prompt: "hello ".repeat(60),
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.ok(tightPlan.effective_max_tokens >= 256 && tightPlan.effective_max_tokens <= 4096);
+
+    // 8. collectJobs mode: "any" ignores unknown IDs and waits for known running job; persistJob writes final done state
+    const slowJobStart = JSON.parse(
+      (
+        await client.callTool("start_external_task", {
+          model: "gpt-6.2-sol",
+          prompt: "__SLOW__ mode_any",
+          wait_seconds: 0,
+        })
+      ).result.content[0].text
+    );
+    const anyWithUnknown = JSON.parse(
+      (
+        await client.callTool("get_external_task", {
+          job_ids: ["nonexistent-id", slowJobStart.job_id],
+          wait_seconds: 5,
+          mode: "any",
+        })
+      ).result.content[0].text
+    );
+    assert.equal(anyWithUnknown.still_running.length, 0, "mode: 'any' must wait for known running job despite unknown ID");
+    assert.equal(anyWithUnknown.results[0].status, "unknown");
+    assert.equal(anyWithUnknown.results[1].status, "done");
+
+    // Verify persisted job file on disk has final status "done"
+    const persisted = JSON.parse(await fsp.readFile(path.join(jobsDir, `${slowJobStart.job_id}.json`), "utf8"));
+    assert.equal(persisted.status, "done");
+  });
+
+  it("P7: BFS multi-hop sibling fallback, app_save_model partial model/comma fallback/blank validation, getAsyncDispatcher, slow catch-path cap, medium floor & headroom<=0 clamp", async () => {
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+
+    // 1. P0 regression: A -> ["B", "C"], B -> ["D"]; A/B/D fail => C must be reached
+    await client.callTool("app_save_model", {
+      alias: "bfs-d",
+      baseUrl,
+      apiKey: "k-d",
+      model: "bfs-d",
+    });
+    await client.callTool("app_save_model", {
+      alias: "bfs-c",
+      baseUrl,
+      apiKey: "k-c",
+      model: "bfs-c",
+    });
+    await client.callTool("app_save_model", {
+      alias: "bfs-b",
+      baseUrl,
+      apiKey: "k-b",
+      model: "bfs-b",
+      fallbackModel: ["bfs-d"],
+    });
+    await client.callTool("app_save_model", {
+      alias: "bfs-a",
+      baseUrl,
+      apiKey: "k-a",
+      model: "bfs-a",
+      fallbackModel: ["bfs-b", "bfs-c"],
+    });
+
+    const hitsBeforeBfs = mockHits.length;
+    const bfsRes = await client.callTool("ask_external_model", {
+      model: "bfs-a",
+      prompt: "__BFS_SIBLING__ test",
+    });
+    assert.ok(!bfsRes.result.isError, `Expected BFS fallback to succeed on bfs-c, got: ${bfsRes.result.content[0].text}`);
+    assert.match(bfsRes.result.content[0].text, /\[Fallback:.*used bfs-c\]/);
+    const bfsModelsHit = mockHits.slice(hitsBeforeBfs).map((h) => h.model);
+    assert.ok(bfsModelsHit.includes("bfs-a"));
+    assert.ok(bfsModelsHit.includes("bfs-b"));
+    assert.ok(bfsModelsHit.includes("bfs-c"), "Unvisited sibling bfs-c must be reached");
+
+    // 2. app_save_model preserves prev.model when model !== alias, splits comma-separated fallbackModel, rejects blank alias/baseUrl
+    const customModelSave = await client.callTool("app_save_model", {
+      alias: "my-alias",
+      model: "upstream/custom-model-v2",
+      baseUrl,
+      apiKey: "k-alias",
+      fallbackModel: "bfs-b, bfs-c",
+    });
+    assert.ok(!customModelSave.result.isError);
+    assert.equal(customModelSave.result.structuredContent.models["my-alias"].model, "upstream/custom-model-v2");
+    assert.deepEqual(customModelSave.result.structuredContent.models["my-alias"].fallbackModel, ["bfs-b", "bfs-c"]);
+
+    // Partial update omitting model must preserve prev.model ("upstream/custom-model-v2")
+    const partialModelSave = await client.callTool("app_save_model", {
+      alias: "my-alias",
+      baseUrl,
+      description: "updated desc",
+    });
+    assert.ok(!partialModelSave.result.isError);
+    assert.equal(partialModelSave.result.structuredContent.models["my-alias"].model, "upstream/custom-model-v2");
+    assert.deepEqual(partialModelSave.result.structuredContent.models["my-alias"].fallbackModel, ["bfs-b", "bfs-c"]);
+
+    // Reject blank alias and blank baseUrl
+    const blankAlias = await client.callTool("app_save_model", { alias: "   ", baseUrl });
+    assert.equal(blankAlias.result.isError, true);
+    const blankUrl = await client.callTool("app_save_model", { alias: "valid-alias", baseUrl: "   " });
+    assert.equal(blankUrl.result.isError, true);
+
+    // 3. getAsyncDispatcher() returns a defined dispatcher
+    const dispatcher = await getAsyncDispatcher();
+    assert.ok(dispatcher !== undefined, "getAsyncDispatcher() must return a defined undici Agent");
+
+    // 4. Slow catch-path retry cap in fetchWithRetries (empty SSE after 80ms > slowSkipMs=40ms)
+    const slowUrl = `http://127.0.0.1:${mockPort}/slow-empty-sse`;
+    const hitsBeforeSlowFb = mockHits.length;
+    await assert.rejects(
+      () =>
+        fetchWithRetries(
+          slowUrl,
+          { method: "POST", body: JSON.stringify({ model: "slow-catch-fb" }) },
+          { maxRetries: 4, backoffBaseMs: 10, slowSkipMs: 40, slowMaxRetries: 1, hasFallback: true }
+        ),
+      /empty SSE stream/i
+    );
+    assert.equal(
+      mockHits.slice(hitsBeforeSlowFb).filter((h) => h.url === "/slow-empty-sse").length,
+      1,
+      "Slow catch-path with hasFallback:true must cap at 0 retries (1 attempt)"
+    );
+
+    const hitsBeforeSlowNoFb = mockHits.length;
+    await assert.rejects(
+      () =>
+        fetchWithRetries(
+          slowUrl,
+          { method: "POST", body: JSON.stringify({ model: "slow-catch-nofb" }) },
+          { maxRetries: 4, backoffBaseMs: 10, slowSkipMs: 40, slowMaxRetries: 1, hasFallback: false }
+        ),
+      /empty SSE stream/i
+    );
+    assert.equal(
+      mockHits.slice(hitsBeforeSlowNoFb).filter((h) => h.url === "/slow-empty-sse").length,
+      2,
+      "Slow catch-path with hasFallback:false and slowMaxRetries:1 must cap at 1 retry (2 attempts)"
+    );
+
+    // 5. Server-side medium max_tokens floor (16384), effort normalization, and headroom <= 0 clamping
+    const mediumFloor = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "gpt-6.2-sol",
+          prompt: "floor medium",
+          reasoning_effort: " MEDIUM ",
+          max_tokens: 4096,
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(mediumFloor.reasoning_effort, "medium");
+    assert.equal(mediumFloor.effective_max_tokens, 16384);
+
+    // headroom <= 0 (contextWindow=2000, estPromptTokens > 0 => headroom = 2000 - est - 2048 < 0 => clamped to 256)
+    await client.callTool("app_save_model", {
+      alias: "tiny-ctx",
+      baseUrl,
+      apiKey: "k-tiny",
+      contextWindow: 2000,
+    });
+    const tinyPlan = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "tiny-ctx",
+          prompt: "hello tiny context",
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(tinyPlan.effective_max_tokens, 256);
+
+    // 6. summaryLine includes missingUsage ("no-usage")
+    const usageText = (await client.callTool("app_get_usage", { limit: 10 })).result.content[0].text;
+    assert.match(usageText, /no-usage/);
+  });
+
+  it("P8: DEFAULT_START_WAIT_SECONDS=135, getAsyncDispatcher connect timeout 30s, and 401/402/403 deadProviders skip", async () => {
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+    const altBaseUrl = `http://127.0.0.1:${mockPort}/alt-v1`;
+
+    // 1. DEFAULT_START_WAIT_SECONDS is 135 and reflected in tool schemas
+    assert.equal(DEFAULT_START_WAIT_SECONDS, 135);
+    const listed = await client.request("tools/list");
+    const startTool = listed.result.tools.find((t) => t.name === "start_external_task");
+    const askTool = listed.result.tools.find((t) => t.name === "ask_external_model");
+    assert.match(startTool.description, /default 135/);
+    assert.match(startTool.inputSchema.properties.wait_seconds.description, /default 135/);
+    assert.match(askTool.description, /waits up to 135s/);
+
+    // 2. getAsyncDispatcher() returns a defined Agent configured with connect.timeout === 30_000
+    const dispatcher = await getAsyncDispatcher();
+    assert.ok(dispatcher !== undefined, "getAsyncDispatcher() must return a defined undici Agent");
+    const optSym = Object.getOwnPropertySymbols(dispatcher).find((s) => String(s).includes("options"));
+    if (optSym && dispatcher[optSym]) {
+      assert.equal(dispatcher[optSym].connect?.timeout, 30_000);
+      assert.ok(dispatcher[optSym].headersTimeout >= 20 * 60 * 1000);
+      assert.ok(dispatcher[optSym].bodyTimeout >= 20 * 60 * 1000);
+    }
+
+    // 3a. HTTP 402 skips same-provider sibling (even with trailing slash on baseUrl) and jumps straight to alternate provider
+    await client.callTool("app_save_model", {
+      alias: "p8-alt-prov",
+      baseUrl: altBaseUrl,
+      apiKey: "alt-prov-secret",
+      model: "p8-alt-prov",
+    });
+    await client.callTool("app_save_model", {
+      alias: "p8-same-prov",
+      baseUrl: `${baseUrl}/`,
+      apiKey: "dead-402-secret",
+      model: "p8-same-prov",
+    });
+    await client.callTool("app_save_model", {
+      alias: "p8-primary",
+      baseUrl,
+      apiKey: "dead-402-secret",
+      model: "p8-primary",
+      fallbackModel: ["p8-same-prov", "p8-alt-prov"],
+    });
+
+    const hitsBefore402 = mockHits.length;
+    const res402 = await client.callTool("ask_external_model", {
+      model: "p8-primary",
+      prompt: "__FORCE_402__ test",
+    });
+    assert.ok(!res402.result.isError, `Expected 402 fallback to p8-alt-prov, got: ${res402.result.content[0].text}`);
+    assert.match(res402.result.content[0].text, /\[Fallback: p8-primary: Gateway HTTP 402:.*used p8-alt-prov\]/);
+    assert.doesNotMatch(res402.result.content[0].text, /dead-402-secret|alt-prov-secret/);
+    const hits402 = mockHits.slice(hitsBefore402);
+    assert.equal(hits402.filter((h) => h.model === "p8-primary").length, 1);
+    assert.equal(
+      hits402.filter((h) => h.model === "p8-same-prov").length,
+      0,
+      "Same-(baseUrl, apiKey) fallback must be skipped after 402"
+    );
+    assert.equal(hits402.filter((h) => h.model === "p8-alt-prov").length, 1);
+
+    // 3b. HTTP 401 skips linear same-provider hop while still traversing its fallbackModel to alternate provider
+    await client.callTool("app_save_model", {
+      alias: "p8-chain-2",
+      baseUrl,
+      apiKey: "dead-401-secret",
+      model: "p8-chain-2",
+      fallbackModel: "p8-alt-prov",
+    });
+    await client.callTool("app_save_model", {
+      alias: "p8-chain-1",
+      baseUrl,
+      apiKey: "dead-401-secret",
+      model: "p8-chain-1",
+      fallbackModel: "p8-chain-2",
+    });
+
+    const hitsBefore401 = mockHits.length;
+    const res401 = await client.callTool("ask_external_model", {
+      model: "p8-chain-1",
+      prompt: "__FORCE_401__ test",
+    });
+    assert.ok(!res401.result.isError, `Expected 401 linear chain to reach p8-alt-prov, got: ${res401.result.content[0].text}`);
+    assert.match(res401.result.content[0].text, /\[Fallback: p8-chain-1: Gateway HTTP 401:.*used p8-alt-prov\]/);
+    const hits401 = mockHits.slice(hitsBefore401);
+    assert.equal(hits401.filter((h) => h.model === "p8-chain-1").length, 1);
+    assert.equal(hits401.filter((h) => h.model === "p8-chain-2").length, 0);
+    assert.equal(hits401.filter((h) => h.model === "p8-alt-prov").length, 1);
+
+    // 3c. HTTP 403 when only fallback shares dead provider skips fallback and surfaces 403 error
+    await client.callTool("app_save_model", {
+      alias: "p8-dead-only-fb",
+      baseUrl,
+      apiKey: "dead-403-secret",
+      model: "p8-dead-only-fb",
+    });
+    await client.callTool("app_save_model", {
+      alias: "p8-dead-only",
+      baseUrl,
+      apiKey: "dead-403-secret",
+      model: "p8-dead-only",
+      fallbackModel: ["p8-dead-only-fb"],
+    });
+
+    const hitsBefore403 = mockHits.length;
+    const res403 = await client.callTool("ask_external_model", {
+      model: "p8-dead-only",
+      prompt: "__FORCE_403__ test",
+    });
+    assert.equal(res403.result.isError, true);
+    assert.match(res403.result.content[0].text, /Gateway HTTP 403/);
+    const hits403 = mockHits.slice(hitsBefore403);
+    assert.equal(hits403.filter((h) => h.model === "p8-dead-only").length, 1);
+    assert.equal(hits403.filter((h) => h.model === "p8-dead-only-fb").length, 0);
+
+    // 3d. Same baseUrl with DIFFERENT apiKey is NOT skipped after 402
+    await client.callTool("app_save_model", {
+      alias: "p8-diffkey-2",
+      baseUrl,
+      apiKey: "alive-diff-secret",
+      model: "p8-diffkey-2",
+    });
+    await client.callTool("app_save_model", {
+      alias: "p8-diffkey-1",
+      baseUrl,
+      apiKey: "dead-diff-secret",
+      model: "p8-diffkey-1",
+      fallbackModel: "p8-diffkey-2",
+    });
+
+    const hitsBeforeDiff = mockHits.length;
+    const resDiff = await client.callTool("ask_external_model", {
+      model: "p8-diffkey-1",
+      prompt: "__FORCE_402__ test",
+    });
+    assert.ok(!resDiff.result.isError, `Expected different apiKey on same baseUrl to be tried, got: ${resDiff.result.content[0].text}`);
+    assert.match(resDiff.result.content[0].text, /\[Fallback: p8-diffkey-1: Gateway HTTP 402:.*used p8-diffkey-2\]/);
+    const hitsDiff = mockHits.slice(hitsBeforeDiff);
+    assert.equal(hitsDiff.filter((h) => h.model === "p8-diffkey-1").length, 1);
+    assert.equal(hitsDiff.filter((h) => h.model === "p8-diffkey-2").length, 1);
+  });
+
+  it("P9: persistent sessions, prefix-cache invariants, attached_files dedup, reasoning strip, reset_session, async serialization, disk reload, manage_external_session & UI Chats tools", async () => {
+    const sessionsDir = path.join(path.dirname(usageFile), "sessions");
+    const appTsPath = path.join(fixturesDir, "src", "app.ts");
+    const readmePath = path.join(fixturesDir, "src", "readme.md");
+
+    // 1. Schemas expose session_id, reset_session, manage_external_session, and app_* session tools
+    const listed = await client.request("tools/list");
+    const names = listed.result.tools.map((t) => t.name);
+    for (const toolName of [
+      "manage_external_session",
+      "app_get_sessions",
+      "app_get_session_history",
+      "app_clear_session",
+      "app_delete_session",
+      "app_send_session_message",
+    ]) {
+      assert.ok(names.includes(toolName), `Missing tool ${toolName}`);
+    }
+    const askTool = listed.result.tools.find((t) => t.name === "ask_external_model");
+    const startTool = listed.result.tools.find((t) => t.name === "start_external_task");
+    assert.ok(askTool.inputSchema.properties.session_id);
+    assert.ok(askTool.inputSchema.properties.reset_session);
+    assert.ok(startTool.inputSchema.properties.session_id);
+    assert.ok(startTool.inputSchema.properties.reset_session);
+
+    // 2. Reject path traversal / invalid session_id cleanly
+    for (const badId of ["../escape", "a/b", "a\\b", "..", "bad id with spaces"]) {
+      const badRes = await client.callTool("ask_external_model", {
+        session_id: badId,
+        prompt: "hi",
+      });
+      assert.equal(badRes.result.isError, true, `Expected error for invalid session_id: ${badId}`);
+      assert.match(badRes.result.content[0].text, /Invalid session_id/);
+    }
+
+    // 3. Turn 1: create session with fixed system, file attachment, and reasoning block
+    const hitIdxTurn1 = mockHits.length;
+    const t1 = await client.callTool("ask_external_model", {
+      session_id: "audit-1",
+      model: "gpt-6.2-sol",
+      system: "Fixed reviewer prompt.",
+      file_paths: [appTsPath],
+      prompt: "__WITH_REASONING__ review app.ts",
+      include_reasoning: true,
+    });
+    assert.ok(!t1.result.isError, t1.result.content[0].text);
+    assert.match(t1.result.content[0].text, /<reasoning>/, "Caller still receives <reasoning> when include_reasoning:true");
+    assert.match(t1.result.content[0].text, /Clean final answer/);
+
+    const turn1Hit = mockHits[hitIdxTurn1];
+    assert.equal(turn1Hit.messages.length, 2);
+    assert.deepEqual(turn1Hit.messages[0], { role: "system", content: "Fixed reviewer prompt." });
+    assert.match(turn1Hit.messages[1].content, /export const x = 42/);
+
+    // Persisted JSON on disk has clean assistant history (no <reasoning>) and cachedTokens=2000
+    const diskSessionPath = path.join(sessionsDir, "audit-1.json");
+    const disk1 = JSON.parse(await fsp.readFile(diskSessionPath, "utf8"));
+    assert.equal(disk1.session_id, "audit-1");
+    assert.equal(disk1.model, "gpt-6.2-sol");
+    assert.equal(disk1.system, "Fixed reviewer prompt.");
+    assert.equal(disk1.messages.length, 2);
+    assert.equal(disk1.messages[1].role, "assistant");
+    assert.equal(disk1.messages[1].content, "Clean final answer");
+    assert.doesNotMatch(disk1.messages[1].content, /<reasoning>/i);
+    assert.equal(disk1.attached_files.length, 1);
+    assert.equal(disk1.cachedTokens, 2000);
+
+    // 4. Turn 2: omit model (inherits session model), pass conflicting system (must be ignored!),
+    //    pass [app.ts, readme.md] (app.ts must NOT be re-attached!), and track cache_read_input_tokens
+    const hitIdxTurn2 = mockHits.length;
+    const t2 = await client.callTool("ask_external_model", {
+      session_id: "audit-1",
+      system: "CONFLICTING SYSTEM PROMPT THAT MUST BE IGNORED",
+      file_paths: [appTsPath, readmePath],
+      prompt: "__CACHE_READ_ANTHROPIC__ follow-up on readme",
+    });
+    assert.ok(!t2.result.isError, t2.result.content[0].text);
+    const turn2Hit = mockHits[hitIdxTurn2];
+    assert.equal(turn2Hit.model, "gpt-6.2-sol");
+    assert.equal(turn2Hit.messages.length, 4);
+    // Prefix-cache invariant: messages[0..2] must be byte-for-byte identical to Turn 1 + clean assistant reply
+    assert.deepEqual(turn2Hit.messages[0], turn1Hit.messages[0]);
+    assert.deepEqual(turn2Hit.messages[1], turn1Hit.messages[1]);
+    assert.deepEqual(turn2Hit.messages[2], { role: "assistant", content: "Clean final answer" });
+    // New turn user message attaches ONLY readme.md, NOT app.ts
+    assert.match(turn2Hit.messages[3].content, /# Hello/);
+    assert.doesNotMatch(turn2Hit.messages[3].content, /export const x = 42/);
+
+    const disk2 = JSON.parse(await fsp.readFile(diskSessionPath, "utf8"));
+    assert.equal(disk2.system, "Fixed reviewer prompt.");
+    assert.equal(disk2.messages.length, 4);
+    assert.equal(disk2.attached_files.length, 2);
+    assert.equal(disk2.cachedTokens, 5500);
+
+    // 5. dry_run reports session metadata, warns on conflicting system, skips already-attached file, does NOT mutate disk
+    const dryHitBefore = mockHits.length;
+    const drySession = await client.callTool("ask_external_model", {
+      session_id: "audit-1",
+      system: "Different system",
+      file_paths: [appTsPath],
+      prompt: "Dry run check",
+      dry_run: true,
+    });
+    assert.equal(mockHits.length, dryHitBefore);
+    const dryRep = JSON.parse(drySession.result.content[0].text);
+    assert.equal(dryRep.session_id, "audit-1");
+    assert.equal(dryRep.session_existed, true);
+    assert.equal(dryRep.history_messages, 4);
+    assert.equal(dryRep.previously_attached_files, 2);
+    assert.equal(dryRep.attached_count, 0);
+    assert.ok(dryRep.skipped_files.some((s) => s.reason === "already_attached_in_session"));
+    assert.ok(dryRep.warnings.some((w) => /Ignored conflicting system prompt/.test(w)));
+    const diskAfterDry = JSON.parse(await fsp.readFile(diskSessionPath, "utf8"));
+    assert.equal(diskAfterDry.messages.length, 4);
+
+    // 6. Reload from disk on fresh server restart
+    const restartedClient = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: usageFile,
+      EXTERNAL_MODELS_SPILL_BYTES: "4096",
+    });
+    try {
+      const listAfterRestart = await restartedClient.callTool("manage_external_session", { action: "list" });
+      assert.ok(!listAfterRestart.result.isError);
+      const sessionsAfterRestart = listAfterRestart.result.structuredContent.sessions;
+      const reloaded = sessionsAfterRestart.find((s) => s.session_id === "audit-1");
+      assert.ok(reloaded, "audit-1 must reload from disk after server restart");
+      assert.equal(reloaded.messageCount, 4);
+      assert.equal(reloaded.cachedTokens, 5500);
+
+      const histAfterRestart = await restartedClient.callTool("manage_external_session", {
+        action: "get_history",
+        session_id: "audit-1",
+      });
+      assert.equal(histAfterRestart.result.structuredContent.session.messages.length, 4);
+      assert.equal(histAfterRestart.result.structuredContent.session.system, "Fixed reviewer prompt.");
+    } finally {
+      await restartedClient.close();
+    }
+
+    // 7. Concurrent start_external_task turns on same session_id serialize cleanly without corrupting history
+    const hitsBeforeAsync = mockHits.length;
+    const [a1Start, a2Start] = await Promise.all([
+      client.callTool("start_external_task", {
+        session_id: "async-sess",
+        model: "gpt-6.2-sol",
+        system: "Async system",
+        prompt: "__SLOW__ async turn 1",
+        wait_seconds: 0,
+      }),
+      client.callTool("start_external_task", {
+        session_id: "async-sess",
+        model: "gpt-6.2-sol",
+        prompt: "async turn 2",
+        wait_seconds: 0,
+      }),
+    ]);
+    const jA1 = JSON.parse(a1Start.result.content[0].text);
+    const jA2 = JSON.parse(a2Start.result.content[0].text);
+    const bothDone = await client.callTool("get_external_task", {
+      job_ids: [jA1.job_id, jA2.job_id],
+      wait_seconds: 10,
+      mode: "all",
+    });
+    const bothJson = JSON.parse(bothDone.result.content[0].text);
+    assert.equal(bothJson.still_running.length, 0);
+    assert.equal(bothJson.results[0].status, "done");
+    assert.equal(bothJson.results[1].status, "done");
+
+    const asyncHits = mockHits.slice(hitsBeforeAsync);
+    assert.equal(asyncHits.length, 2);
+    assert.equal(asyncHits[0].messages.length, 2);
+    assert.equal(asyncHits[1].messages.length, 4, "Second concurrent async turn must see first turn's committed history");
+    assert.deepEqual(asyncHits[1].messages[0], asyncHits[0].messages[0]);
+    assert.deepEqual(asyncHits[1].messages[1], asyncHits[0].messages[1]);
+
+    // 8. reset_session: true wipes prior history & attached_files and accepts a new system prompt
+    const hitIdxReset = mockHits.length;
+    const resetRes = await client.callTool("ask_external_model", {
+      session_id: "audit-1",
+      reset_session: true,
+      system: "Brand new system.",
+      prompt: "Fresh start prompt",
+    });
+    assert.ok(!resetRes.result.isError);
+    const resetHit = mockHits[hitIdxReset];
+    assert.equal(resetHit.messages.length, 2);
+    assert.deepEqual(resetHit.messages[0], { role: "system", content: "Brand new system." });
+    assert.deepEqual(resetHit.messages[1], { role: "user", content: "Fresh start prompt" });
+    const resetHist = (await client.callTool("manage_external_session", { action: "get_history", session_id: "audit-1" }))
+      .result.structuredContent.session;
+    assert.equal(resetHist.messages.length, 2);
+    assert.equal(resetHist.attached_files.length, 0);
+    assert.equal(resetHist.system, "Brand new system.");
+
+    // 9. manage_external_session (send, clear, delete) + UI app_* session tools
+    const uiSend = await client.callTool("app_send_session_message", {
+      session_id: "ui-chat-1",
+      model: "gpt-6.2-sol",
+      system: "UI helper",
+      prompt: "Hello from Chats tab",
+    });
+    assert.ok(!uiSend.result.isError);
+    assert.equal(uiSend.result.structuredContent.session.messages.length, 2);
+    assert.equal(uiSend.result.structuredContent.session.cachedTokens, 2000);
+
+    const uiList = await client.callTool("app_get_sessions");
+    assert.ok(uiList.result.structuredContent.sessions.some((s) => s.session_id === "ui-chat-1"));
+
+    const uiHist = await client.callTool("app_get_session_history", { session_id: "ui-chat-1" });
+    assert.equal(uiHist.result.structuredContent.session.messages.length, 2);
+
+    const uiClear = await client.callTool("app_clear_session", { session_id: "ui-chat-1" });
+    assert.equal(uiClear.result.structuredContent.session.messages.length, 0);
+    assert.equal(uiClear.result.structuredContent.session.cachedTokens, 0);
+    assert.equal(uiClear.result.structuredContent.session.system, "UI helper");
+
+    const uiDel = await client.callTool("app_delete_session", { session_id: "ui-chat-1" });
+    assert.equal(uiDel.result.structuredContent.deleted, true);
+    assert.ok(!uiDel.result.structuredContent.sessions.some((s) => s.session_id === "ui-chat-1"));
+
+    const mgmtSend = await client.callTool("manage_external_session", {
+      action: "send",
+      session_id: "audit-1",
+      prompt: "Second turn via manage_external_session",
+    });
+    assert.ok(!mgmtSend.result.isError);
+    assert.equal(mgmtSend.result.structuredContent.session.messageCount, 4);
+
+    const mgmtClear = await client.callTool("manage_external_session", {
+      action: "clear",
+      session_id: "audit-1",
+    });
+    assert.equal(mgmtClear.result.structuredContent.cleared, true);
+    assert.equal(mgmtClear.result.structuredContent.session.messageCount, 0);
+
+    const mgmtDel = await client.callTool("manage_external_session", {
+      action: "delete",
+      session_id: "audit-1",
+    });
+    assert.equal(mgmtDel.result.structuredContent.deleted, true);
+    assert.equal(fs.existsSync(diskSessionPath), false);
+
+    // 10. Built panel.html includes Chats tab and parses cleanly
+    const html = await fsp.readFile(path.join(ROOT, "dist", "panel.html"), "utf8");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+    assert.ok(scriptMatch && scriptMatch[1].length > 1000);
+    assert.doesNotThrow(() => new Function(scriptMatch[1]));
+    assert.match(html, /tab-btn-chats/);
+    assert.match(html, /app_send_session_message/);
+  });
+
+  it("P10: Gemini usageMetadata / DeepSeek cachedTokens, 403 ET-4105 session fallback persistence, error/empty-reply isolation, and sub-range dedup", async () => {
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+    const altBaseUrl = `http://localhost:${mockPort}/v1`;
+    const sessionsDir = path.join(path.dirname(usageFile), "sessions");
+    const appTsPath = path.join(fixturesDir, "src", "app.ts");
+
+    // Register neon-403-primary -> [neon-403-sibling (same key/provider), savant-fallback (alt provider)]
+    await client.callTool("app_save_model", {
+      alias: "savant-fallback",
+      baseUrl: altBaseUrl,
+      apiKey: "key-savant-alt",
+      model: "savant-fallback",
+      contextWindow: 1000000,
+    });
+    await client.callTool("app_save_model", {
+      alias: "neon-403-sibling",
+      baseUrl,
+      apiKey: "key-hex-dead",
+      model: "neon-403-sibling",
+      fallbackModel: ["savant-fallback"],
+    });
+    await client.callTool("app_save_model", {
+      alias: "neon-403-primary",
+      baseUrl,
+      apiKey: "key-hex-dead",
+      model: "neon-403-primary",
+      fallbackModel: ["neon-403-sibling", "savant-fallback"],
+    });
+
+    // 1. 403 ET-4105 on Turn 1 falls back via deadProviders to savant-fallback;
+    //    session persists model="savant-fallback" and clean assistant text (no [Fallback: ...] banner).
+    const hitsBefore403 = mockHits.length;
+    const t1 = await client.callTool("ask_external_model", {
+      session_id: "p10-fallback",
+      model: "neon-403-primary",
+      system: "Strict reviewer",
+      file_paths: [`${appTsPath}:1-2`],
+      prompt: "__FORCE_403_ET4105__ check app.ts",
+    });
+    assert.ok(!t1.result.isError, t1.result.content[0].text);
+    assert.match(t1.result.content[0].text, /\[Fallback: neon-403-primary:.*403.*used savant-fallback\]/);
+    const hitsT1 = mockHits.slice(hitsBefore403).map((h) => h.model);
+    assert.deepEqual(hitsT1, ["neon-403-primary", "savant-fallback"], "Same-provider sibling must be skipped via deadProviders");
+
+    const diskPath = path.join(sessionsDir, "p10-fallback.json");
+    const disk1 = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(disk1.model, "savant-fallback", "Session must persist actual succeeded fallback model");
+    assert.equal(disk1.messages.length, 2);
+    assert.equal(disk1.messages[1].content, "OK");
+    assert.doesNotMatch(disk1.messages[1].content, /\[Fallback:/);
+    assert.equal(disk1.cachedTokens, 2000);
+
+    // 2. Turn 2 omits model -> hits savant-fallback directly (0 wasted 403 calls!),
+    //    extracts Gemini usageMetadata.cachedContentTokenCount, and skips sub-range app.ts:1-1 covered by app.ts:1-2.
+    const hitsBeforeT2 = mockHits.length;
+    const t2 = await client.callTool("ask_external_model", {
+      session_id: "p10-fallback",
+      file_paths: [`${appTsPath}:1-1`],
+      prompt: "__GEMINI_USAGE__ follow-up",
+    });
+    assert.ok(!t2.result.isError, t2.result.content[0].text);
+    const hitsT2 = mockHits.slice(hitsBeforeT2);
+    assert.equal(hitsT2.length, 1, "Turn 2 must go straight to savant-fallback without re-hitting 403 primary");
+    assert.equal(hitsT2[0].model, "savant-fallback");
+    assert.equal(hitsT2[0].messages.length, 4);
+    assert.doesNotMatch(hitsT2[0].messages[3].content, /export const x = 42/, "Sub-range app.ts:1-1 covered by 1-2 must be skipped");
+    const disk2 = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(disk2.cachedTokens, 4800, "2000 + 2800 from Gemini usageMetadata.cachedContentTokenCount");
+
+    // 3. Turn 3 extracts DeepSeek prompt_cache_hit_tokens
+    const t3 = await client.callTool("ask_external_model", {
+      session_id: "p10-fallback",
+      prompt: "__DEEPSEEK_USAGE__ third turn",
+    });
+    assert.ok(!t3.result.isError, t3.result.content[0].text);
+    const disk3 = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(disk3.cachedTokens, 6600, "4800 + 1800 from DeepSeek prompt_cache_hit_tokens");
+    assert.equal(disk3.messages.length, 6);
+
+    // 4. Empty assistant reply (finish_reason=length on reasoning) must NOT poison session.messages
+    const tEmpty = await client.callTool("ask_external_model", {
+      session_id: "p10-fallback",
+      prompt: "__EMPTY_LENGTH__ heavy reasoning",
+    });
+    assert.ok(!tEmpty.result.isError);
+    assert.match(tEmpty.result.content[0].text, /WARNING:.*max_tokens/);
+    const diskAfterEmpty = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(diskAfterEmpty.messages.length, 6, "Empty assistant turn must not be appended to session");
+
+    // 5. Failed turn (all models fail, even with reset_session: true) must NOT corrupt or wipe session on disk
+    const tFail = await client.callTool("ask_external_model", {
+      session_id: "p10-fallback",
+      model: "broken-model",
+      reset_session: true,
+      prompt: "Will fail 500",
+    });
+    assert.equal(tFail.result.isError, true);
+    const diskAfterFail = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.equal(diskAfterFail.messages.length, 6);
+    assert.equal(diskAfterFail.model, "savant-fallback");
+    assert.equal(diskAfterFail.system, "Strict reviewer");
+
+    // Cleanup
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p10-fallback" });
   });
 });

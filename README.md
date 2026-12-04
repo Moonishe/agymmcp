@@ -55,7 +55,7 @@ See [`dist/gateways.example.json`](dist/gateways.example.json) for a full annota
 - `contextWindow`: Total token window (used to clamp `max_tokens` and derive default `maxPromptTokens = 80%`).
 - `maxPromptTokens`: Explicit safe prompt token ceiling (e.g. `800000` for `subq-savant-1.4`).
 - `maxRequestBytes`: Hard HTTP request body limit in bytes (e.g. `8000` for `eide.pro`).
-- `fallbackModel`: Optional alias to try on failure (automatically skipped if payload exceeds fallback's limits; cycle-safe).
+- `fallbackModel`: Optional alias or ordered array of aliases (e.g. `"gpt-6.2-sol-free"` or `["gpt-6.2-sol-free", "gemini-4-neon", "subq-savant-1.4"]`) to try on failure (automatically skipped if payload exceeds fallback's limits; cycle-safe).
 - `pricing`: Structured object `{ input, cachedInput, output, tiers: [{ above, input, cachedInput, output }] }` or shorthand string `"2/0.10/10; >272K: 4/0.20/15"` (USD per 1M tokens, or `"free"`).
 - `streamUsage`: Set `false` to opt out of `stream_options: { include_usage: true }`.
 

@@ -10,15 +10,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH =
   (process.env.EXTERNAL_MODELS_CONFIG_PATH || "").trim() || path.join(__dirname, "gateways.json");
 const PANEL_HTML_PATH = path.join(__dirname, "panel.html");
+const DATA_DIR = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "external-models");
 const JOBS_DIR =
-  (process.env.EXTERNAL_MODELS_JOBS_DIR || "").trim() ||
-  path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "external-models", "jobs");
+  (process.env.EXTERNAL_MODELS_JOBS_DIR || "").trim() || path.join(DATA_DIR, "jobs");
 const OUTPUTS_DIR =
-  (process.env.EXTERNAL_MODELS_OUTPUTS_DIR || "").trim() ||
-  path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "external-models", "outputs");
+  (process.env.EXTERNAL_MODELS_OUTPUTS_DIR || "").trim() || path.join(DATA_DIR, "outputs");
 const USAGE_FILE =
-  (process.env.EXTERNAL_MODELS_USAGE_FILE || "").trim() ||
-  path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "external-models", "usage.jsonl");
+  (process.env.EXTERNAL_MODELS_USAGE_FILE || "").trim() || path.join(DATA_DIR, "usage.jsonl");
+const SESSIONS_DIR =
+  (process.env.EXTERNAL_MODELS_SESSIONS_DIR || "").trim() ||
+  ((process.env.EXTERNAL_MODELS_USAGE_FILE || "").trim()
+    ? path.join(path.dirname(process.env.EXTERNAL_MODELS_USAGE_FILE.trim()), "sessions")
+    : path.join(DATA_DIR, "sessions"));
 const SPILL_THRESHOLD_BYTES = (() => {
   const raw = (process.env.EXTERNAL_MODELS_SPILL_BYTES || "").trim();
   if (raw === "") return 10_240;
@@ -31,15 +34,68 @@ const USAGE_MAX_LINES = 5000;
 const USAGE_KEEP_LINES = 3000;
 const SESSION_STARTED_AT = new Date().toISOString();
 const SESSION_ID = `${process.pid}-${Date.now().toString(36)}`;
-const DEFAULT_START_WAIT_SECONDS = 95;
+const DEFAULT_START_WAIT_SECONDS = 135;
+const DEFAULT_GET_WAIT_SECONDS = 120;
 const MAX_WAIT_SECONDS = 150;
 const APP_URI = "ui://external-models/panel.html";
-const RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 523, 524]);
+const PROVIDER_DEAD_STATUSES = new Set([401, 402, 403]);
 const MAX_STORED_JOBS = 200;
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 const SYNC_DEADLINE_MS = 165_000;
 const ASYNC_DEADLINE_MS = 15 * 60 * 1000;
+const ASYNC_DISPATCHER_TIMEOUT_MS = Math.max(ASYNC_DEADLINE_MS + 5 * 60 * 1000, 20 * 60 * 1000);
+const ASYNC_CONNECT_TIMEOUT_MS = 30_000;
 const jobs = new Map();
+const sessions = new Map();
+const sessionLocks = new Map();
+const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+
+let asyncDispatcherPromise = null;
+async function getAsyncDispatcher() {
+  if (!asyncDispatcherPromise) {
+    asyncDispatcherPromise = (async () => {
+      try {
+        const undici = await import("undici");
+        if (typeof undici?.Agent === "function") {
+          return new undici.Agent({
+            headersTimeout: ASYNC_DISPATCHER_TIMEOUT_MS,
+            bodyTimeout: ASYNC_DISPATCHER_TIMEOUT_MS,
+            connect: { timeout: ASYNC_CONNECT_TIMEOUT_MS },
+          });
+        }
+      } catch {
+        // Fall through to Node's built-in undici globalDispatcher
+      }
+      try {
+        let globalDisp =
+          globalThis[Symbol.for("undici.globalDispatcher.1")] ||
+          globalThis[Symbol.for("undici.globalDispatcher.2")];
+        if (!globalDisp) {
+          await fetch("http://0.0.0.0:0", { signal: AbortSignal.abort() }).catch(() => {});
+          globalDisp =
+            globalThis[Symbol.for("undici.globalDispatcher.1")] ||
+            globalThis[Symbol.for("undici.globalDispatcher.2")];
+        }
+        const AgentCtor = globalDisp?.constructor;
+        if (typeof AgentCtor === "function") {
+          return new AgentCtor({
+            headersTimeout: ASYNC_DISPATCHER_TIMEOUT_MS,
+            bodyTimeout: ASYNC_DISPATCHER_TIMEOUT_MS,
+            connect: { timeout: ASYNC_CONNECT_TIMEOUT_MS },
+          });
+        }
+      } catch {
+        // Fall back to default fetch dispatcher
+      }
+      process.stderr.write(
+        "[external-models] Warning: Could not create long-timeout undici Agent; falling back to default fetch dispatcher (300s header timeout).\n"
+      );
+      return undefined;
+    })();
+  }
+  return asyncDispatcherPromise;
+}
 
 function loadConfig() {
   let raw;
@@ -57,7 +113,19 @@ function loadConfig() {
 }
 
 function saveConfig(config) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf8");
+  const payload = JSON.stringify(config, null, 2) + "\n";
+  const tmp = `${CONFIG_PATH}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
+  fs.writeFileSync(tmp, payload, "utf8");
+  try {
+    fs.renameSync(tmp, CONFIG_PATH);
+  } catch {
+    fs.writeFileSync(CONFIG_PATH, payload, "utf8");
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore temp file cleanup error
+    }
+  }
 }
 
 function send(msg) {
@@ -83,37 +151,231 @@ function jobFilePath(jobId) {
   return safeId ? path.join(JOBS_DIR, `${safeId}.json`) : "";
 }
 
-async function persistJob(job) {
-  const fp = jobFilePath(job.id);
-  if (!fp) return;
+// ---------------------------------------------------------------------------
+// Persistent Prefix-Cached Chat Sessions
+// ---------------------------------------------------------------------------
+
+function validateSessionId(raw) {
+  if (typeof raw !== "string") {
+    throw new Error("session_id must be a non-empty string.");
+  }
+  const id = raw.trim();
+  if (!id || id.includes("..") || !SESSION_ID_RX.test(id)) {
+    throw new Error(
+      `Invalid session_id "${raw}". Use 1-80 characters matching [a-zA-Z0-9._-] without ".." or path separators.`
+    );
+  }
+  return id;
+}
+
+function sessionFilePath(sessionId) {
+  const id = validateSessionId(sessionId);
+  const baseDir = path.resolve(SESSIONS_DIR);
+  const fp = path.resolve(baseDir, `${id}.json`);
+  if (!fp.startsWith(baseDir + path.sep)) {
+    throw new Error(`Invalid session_id path traversal: "${sessionId}"`);
+  }
+  return fp;
+}
+
+async function withSessionLock(sessionId, fn) {
+  const id = validateSessionId(sessionId);
+  const prev = sessionLocks.get(id) || Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => {}).then(() => next);
+  sessionLocks.set(id, tail);
+  await prev.catch(() => {});
   try {
-    await fsp.mkdir(JOBS_DIR, { recursive: true });
-    const serializable = {
-      id: job.id,
-      status: job.status,
-      startedAt: job.startedAt,
-      finishedAt: job.finishedAt || null,
-      model: job.model,
-      text: job.text ?? null,
-      spilled: Boolean(job.spilled),
-      outputPath: job.outputPath ?? null,
-      outputBytes: job.outputBytes ?? null,
-      outputLines: job.outputLines ?? null,
-      error: job.error ?? null,
-      usage: job.usage ?? null,
-    };
-    const payload = JSON.stringify(serializable, null, 2) + "\n";
-    const tmp = `${fp}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
-    await fsp.writeFile(tmp, payload, "utf8");
-    try {
-      await fsp.rename(tmp, fp);
-    } catch {
-      await fsp.writeFile(fp, payload, "utf8");
-      await fsp.unlink(tmp).catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (sessionLocks.get(id) === tail) {
+      sessionLocks.delete(id);
+    }
+  }
+}
+
+function stripReasoningBlocks(text) {
+  return String(text ?? "")
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>\s*/gi, "")
+    .trim();
+}
+
+function normalizeSessionRecord(raw, fallbackId) {
+  if (!raw || typeof raw !== "object") return null;
+  const sid = typeof raw.session_id === "string" && raw.session_id.trim() ? raw.session_id.trim() : fallbackId;
+  if (!sid || sid.includes("..") || !SESSION_ID_RX.test(sid)) return null;
+  const now = new Date().toISOString();
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages
+        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+        .map((m) => ({ role: m.role, content: m.content }))
+    : [];
+  const attachedFiles = Array.isArray(raw.attached_files)
+    ? raw.attached_files.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+  return {
+    session_id: sid,
+    model: typeof raw.model === "string" ? raw.model : "",
+    system: typeof raw.system === "string" && raw.system.length > 0 ? raw.system : null,
+    messages,
+    attached_files: attachedFiles,
+    cachedTokens: Number.isFinite(Number(raw.cachedTokens)) && Number(raw.cachedTokens) >= 0 ? Math.trunc(Number(raw.cachedTokens)) : 0,
+    createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now,
+  };
+}
+
+function summarizeSession(s) {
+  return {
+    session_id: s.session_id,
+    model: s.model,
+    system: s.system ?? null,
+    messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
+    attachedFilesCount: Array.isArray(s.attached_files) ? s.attached_files.length : 0,
+    attached_files: Array.isArray(s.attached_files) ? [...s.attached_files] : [],
+    cachedTokens: Number(s.cachedTokens) || 0,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+  };
+}
+
+async function persistSession(session) {
+  const fp = sessionFilePath(session.session_id);
+  const serializable = {
+    session_id: session.session_id,
+    model: session.model,
+    system: session.system ?? null,
+    messages: session.messages,
+    attached_files: session.attached_files,
+    cachedTokens: Number(session.cachedTokens) || 0,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  };
+  const payload = JSON.stringify(serializable, null, 2) + "\n";
+  await fsp.mkdir(SESSIONS_DIR, { recursive: true });
+  const tmp = `${fp}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
+  await fsp.writeFile(tmp, payload, "utf8");
+  try {
+    await fsp.rename(tmp, fp);
+  } catch {
+    await fsp.writeFile(fp, payload, "utf8");
+    await fsp.unlink(tmp).catch(() => {});
+  }
+}
+
+async function loadSession(sessionId) {
+  const id = validateSessionId(sessionId);
+  if (sessions.has(id)) return sessions.get(id);
+  const fp = sessionFilePath(id);
+  try {
+    const raw = await fsp.readFile(fp, "utf8");
+    const parsed = normalizeSessionRecord(JSON.parse(raw), id);
+    if (!parsed) return null;
+    sessions.set(id, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function loadAllSessions() {
+  try {
+    const entries = await fsp.readdir(SESSIONS_DIR);
+    for (const name of entries) {
+      if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
+      const id = name.slice(0, -5);
+      if (!id || id.includes("..") || !SESSION_ID_RX.test(id)) continue;
+      if (sessions.has(id)) continue;
+      try {
+        const raw = await fsp.readFile(path.join(SESSIONS_DIR, name), "utf8");
+        const parsed = normalizeSessionRecord(JSON.parse(raw), id);
+        if (parsed) sessions.set(parsed.session_id, parsed);
+      } catch {
+        // skip unreadable session file
+      }
     }
   } catch {
-    // Best-effort job persistence
+    // SESSIONS_DIR may not exist yet
   }
+  return [...sessions.values()].sort(
+    (a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0)
+  );
+}
+
+async function clearSession(sessionId) {
+  return withSessionLock(sessionId, async () => {
+    const existing = await loadSession(sessionId);
+    if (!existing) {
+      throw new Error(`Session not found: "${validateSessionId(sessionId)}"`);
+    }
+    existing.messages = [];
+    existing.attached_files = [];
+    existing.cachedTokens = 0;
+    existing.updatedAt = new Date().toISOString();
+    sessions.set(existing.session_id, existing);
+    await persistSession(existing);
+    return existing;
+  });
+}
+
+async function deleteSession(sessionId) {
+  return withSessionLock(sessionId, async () => {
+    const id = validateSessionId(sessionId);
+    const hadMem = sessions.delete(id);
+    const fp = sessionFilePath(id);
+    let hadDisk = false;
+    try {
+      await fsp.unlink(fp);
+      hadDisk = true;
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    return { session_id: id, deleted: hadMem || hadDisk };
+  });
+}
+
+function persistJob(job) {
+  const fp = jobFilePath(job.id);
+  if (!fp) return Promise.resolve();
+  const serializable = {
+    id: job.id,
+    status: job.status,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt || null,
+    model: job.model,
+    text: job.text ?? null,
+    spilled: Boolean(job.spilled),
+    outputPath: job.outputPath ?? null,
+    outputBytes: job.outputBytes ?? null,
+    outputLines: job.outputLines ?? null,
+    error: job.error ?? null,
+    usage: job.usage ?? null,
+  };
+  const payload = JSON.stringify(serializable, null, 2) + "\n";
+  const prev = job._persistChain || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await fsp.mkdir(JOBS_DIR, { recursive: true });
+        const tmp = `${fp}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
+        await fsp.writeFile(tmp, payload, "utf8");
+        try {
+          await fsp.rename(tmp, fp);
+        } catch {
+          await fsp.writeFile(fp, payload, "utf8");
+          await fsp.unlink(tmp).catch(() => {});
+        }
+      } catch {
+        // Best-effort job persistence
+      }
+    });
+  job._persistChain = next;
+  return next;
 }
 
 async function loadJob(jobId) {
@@ -198,8 +460,6 @@ async function pruneJobs() {
   }
 }
 
-void pruneJobs();
-
 function getTools(config) {
   const modelNames = Object.keys(config.models || {});
   const defaultModel = config.defaultModel || modelNames[0] || "subq-savant-1.4";
@@ -248,6 +508,16 @@ function getTools(config) {
       type: "boolean",
       description:
         "If true, disable auto spill-to-file for responses > 10 KB and return full text inline (defaults to false).",
+    },
+    session_id: {
+      type: "string",
+      description:
+        "Optional persistent session ID (1-80 chars: [a-zA-Z0-9._-]). Reuses fixed system prompt, message history, and attached_files deduplication across turns to maximize server-side prefix-cache hits.",
+    },
+    reset_session: {
+      type: "boolean",
+      description:
+        "If true alongside session_id, start a fresh session (clearing prior history/attached_files and allowing a new system prompt).",
     },
   };
 
@@ -336,8 +606,7 @@ function getTools(config) {
     },
     {
       name: "get_external_task",
-      description:
-        "Check status or long-poll for completion of one (job_id) or more (job_ids) background tasks started with start_external_task. Pass wait_seconds (up to 150) to block server-side instead of schedule-polling.",
+      description: `Check status or long-poll for completion of one (job_id) or more (job_ids) background tasks started with start_external_task. Long-polls server-side up to wait_seconds (default ${DEFAULT_GET_WAIT_SECONDS}; pass 0 for instant non-blocking peek) instead of schedule-polling.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -352,7 +621,7 @@ function getTools(config) {
           },
           wait_seconds: {
             type: "number",
-            description: "Seconds to long-poll server-side for completion (0..150, default 0).",
+            description: `Seconds to long-poll server-side for completion (0..${MAX_WAIT_SECONDS}, default ${DEFAULT_GET_WAIT_SECONDS}; pass 0 for instant non-blocking status peek).`,
           },
           mode: {
             type: "string",
@@ -360,6 +629,59 @@ function getTools(config) {
             description: "When waiting on multiple job_ids: 'all' (default) or 'any'.",
           },
         },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "manage_external_session",
+      description:
+        "Manage persistent prefix-cached external model chat sessions: list active sessions, get full history, clear messages/attachments (keeping model & fixed system prompt), delete a session, or send a message in a session.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "get_history", "clear", "delete", "send"],
+            description:
+              "Action to perform: 'list', 'get_history', 'clear', 'delete', or 'send'.",
+          },
+          session_id: {
+            type: "string",
+            description: "Session ID (required for get_history, clear, delete, send).",
+          },
+          prompt: {
+            type: "string",
+            description: "User prompt (required when action is 'send').",
+          },
+          model: {
+            type: "string",
+            description: "Optional model alias (used when action is 'send').",
+          },
+          system: {
+            type: "string",
+            description:
+              "Optional fixed system prompt (used when creating or resetting a session via 'send').",
+          },
+          file_paths: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional file paths or line ranges to attach (used when action is 'send').",
+          },
+          reasoning_effort: {
+            type: "string",
+            enum: ["low", "medium", "high", "xhigh"],
+            description: "Optional reasoning effort (used when action is 'send').",
+          },
+          reset_session: {
+            type: "boolean",
+            description: "If true with action 'send', reset session before sending.",
+          },
+          inline: {
+            type: "boolean",
+            description: "If true with action 'send', disable spill-to-file.",
+          },
+        },
+        required: ["action"],
         additionalProperties: false,
       },
     },
@@ -400,7 +722,7 @@ function getTools(config) {
           defaultReasoningEffort: { type: ["string", "null"] },
           maxRequestBytes: { type: ["integer", "null"] },
           maxPromptTokens: { type: ["integer", "null"] },
-          fallbackModel: { type: ["string", "null"] },
+          fallbackModel: { type: ["string", "array", "null"], items: { type: "string" } },
           pricing: {
             type: ["string", "object", "null"],
             description:
@@ -458,6 +780,63 @@ function getTools(config) {
       inputSchema: {
         type: "object",
         properties: { limit: { type: "integer", description: "Recent records to return (1..500, default 50)." } },
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_get_sessions",
+      description: "App-only: list all active/persisted chat sessions.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_get_session_history",
+      description: "App-only: read full message history and metadata for a chat session.",
+      inputSchema: {
+        type: "object",
+        properties: { session_id: { type: "string" } },
+        required: ["session_id"],
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_clear_session",
+      description: "App-only: clear messages, attached_files, and cachedTokens for a chat session.",
+      inputSchema: {
+        type: "object",
+        properties: { session_id: { type: "string" } },
+        required: ["session_id"],
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_delete_session",
+      description: "App-only: permanently delete a chat session from memory and disk.",
+      inputSchema: {
+        type: "object",
+        properties: { session_id: { type: "string" } },
+        required: ["session_id"],
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_send_session_message",
+      description: "App-only: send a chat message in a persistent session from the UI panel.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          session_id: { type: "string" },
+          prompt: { type: "string" },
+          model: { type: "string" },
+          system: { type: "string" },
+          reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+          reset_session: { type: "boolean" },
+        },
+        required: ["session_id", "prompt"],
         additionalProperties: false,
       },
       _meta: { ui: { visibility: ["app"] } },
@@ -610,12 +989,25 @@ function splitGlobRoot(pattern) {
   return { root: norm, relPattern: "" };
 }
 
-async function resolveAndBuildUserContent(prompt, filePaths) {
+async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = []) {
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
-    return { userContent: prompt, attached: [], skipped: [] };
+    return { userContent: prompt, attached: [], skipped: [], newlyAttached: [] };
   }
   const candidates = [];
   const skipped = [];
+  const existingAttachedKeys = new Set();
+  const existingRangesByFile = new Map();
+  for (const rawAtt of Array.isArray(alreadyAttached) ? alreadyAttached : []) {
+    const cleaned = String(rawAtt || "").trim().replace(/\\/g, "/");
+    if (!cleaned) continue;
+    existingAttachedKeys.add(cleaned.toLowerCase());
+    const parsedAtt = parseFileSpec(cleaned);
+    if (parsedAtt.start !== null && parsedAtt.end !== null) {
+      const fk = parsedAtt.filePath.replace(/\\/g, "/").toLowerCase();
+      if (!existingRangesByFile.has(fk)) existingRangesByFile.set(fk, []);
+      existingRangesByFile.get(fk).push({ start: parsedAtt.start, end: parsedAtt.end });
+    }
+  }
 
   for (const rawSpec of filePaths) {
     const specStr = String(rawSpec || "").trim();
@@ -672,12 +1064,29 @@ async function resolveAndBuildUserContent(prompt, filePaths) {
 
   const seen = new Set();
   const attached = [];
+  const newlyAttached = [];
   const parts = [`[Task Overview]\n${String(prompt || "").slice(0, 600)}`];
 
   for (const item of candidates) {
+    const normAbs = path.resolve(item.filePath).replace(/\\/g, "/");
+    const canonicalSpec =
+      item.start !== null && item.end !== null ? `${normAbs}:${item.start}-${item.end}` : normAbs;
+    const canonicalKey = canonicalSpec.toLowerCase();
+    const fullFileKey = normAbs.toLowerCase();
+
     const dedupKey = `${item.filePath.toLowerCase()}|${item.start ?? ""}|${item.end ?? ""}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
+
+    const coveredByExistingRange =
+      item.start !== null &&
+      item.end !== null &&
+      (existingRangesByFile.get(fullFileKey) || []).some((r) => r.start <= item.start && item.end <= r.end);
+
+    if (existingAttachedKeys.has(canonicalKey) || existingAttachedKeys.has(fullFileKey) || coveredByExistingRange) {
+      skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
+      continue;
+    }
 
     let buf;
     try {
@@ -717,6 +1126,7 @@ async function resolveAndBuildUserContent(prompt, filePaths) {
       lineCount = content === "" ? 0 : content.split(/\r?\n/).length;
     }
     parts.push(block);
+    newlyAttached.push(canonicalSpec);
     attached.push({
       path: labelPath,
       range: rangeStr,
@@ -726,8 +1136,12 @@ async function resolveAndBuildUserContent(prompt, filePaths) {
     });
   }
 
+  if (attached.length === 0) {
+    return { userContent: prompt, attached, skipped, newlyAttached };
+  }
+
   parts.push(`[Task Instructions]\n${prompt}`);
-  return { userContent: parts.join("\n\n"), attached, skipped };
+  return { userContent: parts.join("\n\n"), attached, skipped, newlyAttached };
 }
 
 function safeSliceUtf16(str, maxChars) {
@@ -898,11 +1312,36 @@ async function readSseStream(res) {
     try {
       const chunk = JSON.parse(payload);
       if (chunk.error) {
-        throw new Error(chunk.error.message || JSON.stringify(chunk.error));
+        const errObj = chunk.error;
+        const msg = errObj.message || JSON.stringify(errObj);
+        const sseErr = new Error(msg);
+        const status = Number(errObj.status ?? errObj.statusCode ?? errObj.code);
+        if (Number.isFinite(status)) sseErr.httpStatus = status;
+        const errType = String(errObj.type || errObj.code || "").toLowerCase();
+        if (
+          (Number.isFinite(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) ||
+          /invalid_request|authentication|permission|not_found|context_length|billing|insufficient_quota|content_filter|bad_request/i.test(
+            errType
+          ) ||
+          /invalid_request|context_length_exceeded|maximum context length|authentication|unauthorized|forbidden|invalid api key/i.test(
+            msg
+          )
+        ) {
+          sseErr.nonRetryable = true;
+        }
+        throw sseErr;
       }
       if (chunk.model) model = chunk.model;
-      if (chunk.usage && typeof chunk.usage === "object" && Object.keys(chunk.usage).length > 0) {
-        usage = chunk.usage;
+      const chunkUsage =
+        chunk.usage && typeof chunk.usage === "object" && Object.keys(chunk.usage).length > 0
+          ? chunk.usage
+          : chunk.usageMetadata &&
+              typeof chunk.usageMetadata === "object" &&
+              Object.keys(chunk.usageMetadata).length > 0
+            ? chunk.usageMetadata
+            : null;
+      if (chunkUsage) {
+        usage = chunkUsage;
       }
       const c = chunk.choices?.[0];
       if (c) {
@@ -918,37 +1357,57 @@ async function readSseStream(res) {
     }
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 1);
-      processLine(line);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        processLine(line);
+      }
     }
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const line of buffer.split("\n")) {
-      processLine(line);
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        processLine(line);
+      }
     }
+    return { model, content, reasoning, finishReason, usage };
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
-  return { model, content, reasoning, finishReason, usage };
 }
 
-// opts: { maxRetries, backoffBaseMs, jitter, slowSkipMs, signal }
+// opts: { maxRetries, backoffBaseMs, jitter, slowSkipMs, slowMaxRetries, hasFallback, signal, dispatcher }
 async function fetchWithRetries(url, options, opts = {}) {
-  const { maxRetries = 2, backoffBaseMs = 1000, jitter = false, slowSkipMs = 45_000, signal } = opts;
+  const {
+    maxRetries = 2,
+    backoffBaseMs = 1000,
+    jitter = false,
+    slowSkipMs = 45_000,
+    slowMaxRetries = null,
+    hasFallback = false,
+    signal,
+    dispatcher,
+  } = opts;
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const attemptStart = Date.now();
     try {
-      const res = await fetch(url, { ...options, signal });
+      const reqOpts = dispatcher ? { ...options, signal, dispatcher } : { ...options, signal };
+      const res = await fetch(url, reqOpts);
       const ct = res.headers.get("content-type") || "";
-      if (res.ok && ct.includes("text/event-stream") && res.body) {
+      if (res.ok && ct.toLowerCase().includes("text/event-stream") && res.body) {
         const sse = await readSseStream(res);
+        if (!sse.content && !sse.finishReason) {
+          throw new Error("Gateway returned empty SSE stream (0 content, no finish_reason)");
+        }
         return { ok: true, status: res.status, sse };
       }
       const rawText = await res.text();
@@ -956,15 +1415,36 @@ async function fetchWithRetries(url, options, opts = {}) {
         return { ok: true, status: res.status, rawText };
       }
       const elapsedMs = Date.now() - attemptStart;
-      // Don't waste retries on slow upstream timeouts (e.g., Nginx 500/504) when slowSkipMs is set
-      if (!RETRY_STATUSES.has(res.status) || (slowSkipMs && elapsedMs > slowSkipMs) || attempt === maxRetries) {
+      const isSlow = Boolean(slowSkipMs && elapsedMs > slowSkipMs);
+      // Cap Cloudflare 524 (~100s origin timeout) and slow upstream errors so long timeouts don't burn 500s before falling back.
+      let statusMaxRetries = res.status === 524 ? Math.min(maxRetries, slowMaxRetries ?? 1) : maxRetries;
+      if (isSlow) {
+        if (hasFallback || slowMaxRetries === null || slowMaxRetries === undefined) {
+          statusMaxRetries = 0;
+        } else {
+          statusMaxRetries = Math.min(statusMaxRetries, slowMaxRetries);
+        }
+      }
+      if (!RETRY_STATUSES.has(res.status) || attempt >= statusMaxRetries) {
         return { ok: false, status: res.status, rawText };
       }
       lastErr = new Error(`HTTP ${res.status}`);
     } catch (err) {
       lastErr = err;
-      if (isAbortLike(err) || signal?.aborted || attempt === maxRetries) {
-        throw new Error(formatErrorWithCause(err));
+      const elapsedMs = Date.now() - attemptStart;
+      const isSlow = Boolean(slowSkipMs && elapsedMs > slowSkipMs);
+      let errMaxRetries = maxRetries;
+      if (isSlow) {
+        if (hasFallback || slowMaxRetries === null || slowMaxRetries === undefined) {
+          errMaxRetries = 0;
+        } else {
+          errMaxRetries = Math.min(errMaxRetries, slowMaxRetries);
+        }
+      }
+      if (err?.nonRetryable || isAbortLike(err) || signal?.aborted || attempt >= errMaxRetries) {
+        const wrapped = new Error(formatErrorWithCause(err));
+        if (err?.httpStatus !== undefined) wrapped.httpStatus = err.httpStatus;
+        throw wrapped;
       }
     }
     try {
@@ -991,21 +1471,32 @@ function nonNegNum(v) {
 
 function normalizeUsage(u) {
   if (!u || typeof u !== "object") return null;
-  const prompt = nonNegNum(u.prompt_tokens ?? u.input_tokens);
-  const completion = nonNegNum(u.completion_tokens ?? u.output_tokens);
-  if (prompt === null && completion === null) return null;
+  const prompt = nonNegNum(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount);
+  const completion = nonNegNum(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount);
+  const cacheReadInput = nonNegNum(u.cache_read_input_tokens);
   const cached = nonNegNum(
     u.prompt_tokens_details?.cached_tokens ??
       u.input_tokens_details?.cached_tokens ??
       u.cached_tokens ??
-      u.prompt_cache_hit_tokens
+      u.prompt_cache_hit_tokens ??
+      u.cache_read_input_tokens ??
+      u.cachedContentTokenCount ??
+      u.cached_content_token_count ??
+      u.usageMetadata?.cachedContentTokenCount
   );
+  if (prompt === null && completion === null && cacheReadInput === null && cached === null) return null;
   const reasoning = nonNegNum(
     u.completion_tokens_details?.reasoning_tokens ??
       u.output_tokens_details?.reasoning_tokens ??
-      u.reasoning_tokens
+      u.reasoning_tokens ??
+      u.thoughtsTokenCount ??
+      u.thoughts_token_count
   );
-  const promptTokens = prompt ?? 0;
+  const rawPromptTokens =
+    u.prompt_tokens === undefined && u.promptTokenCount === undefined && cacheReadInput !== null
+      ? (prompt ?? 0) + cacheReadInput
+      : (prompt ?? 0);
+  const promptTokens = rawPromptTokens > 0 ? rawPromptTokens : (cached ?? 0);
   return {
     promptTokens,
     cachedTokens: Math.min(cached ?? 0, promptTokens),
@@ -1192,8 +1683,6 @@ async function compactUsageFile() {
   }
 }
 
-usageWriteChain = usageWriteChain.then(compactUsageFile).catch(() => {});
-
 function localDateKey(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -1241,8 +1730,11 @@ function summarizeUsage(records) {
 }
 
 function summaryLine(label, b) {
-  const unpriced = b.unpriced ? `, ${b.unpriced} unpriced` : "";
-  return `${label}: ${fmtUsd(b.costUsd)} · ${b.requests} req · ${fmtTokens(b.promptTokens)} in (${fmtTokens(b.cachedTokens)} cached) / ${fmtTokens(b.completionTokens)} out${unpriced}`;
+  const notes = [];
+  if (b.unpriced) notes.push(`${b.unpriced} unpriced`);
+  if (b.missingUsage) notes.push(`${b.missingUsage} no-usage`);
+  const suffix = notes.length ? `, ${notes.join(", ")}` : "";
+  return `${label}: ${fmtUsd(b.costUsd)} · ${b.requests} req · ${fmtTokens(b.promptTokens)} in (${fmtTokens(b.cachedTokens)} cached) / ${fmtTokens(b.completionTokens)} out${suffix}`;
 }
 
 function effectiveMaxPromptTokens(entry) {
@@ -1285,8 +1777,27 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
     typeof coercedMax === "number" && Number.isFinite(coercedMax) && coercedMax > 0
       ? Math.trunc(coercedMax)
       : defaultMaxTokens;
-  const effectiveReasoningEffort =
-    args.reasoning_effort || entry.defaultReasoningEffort || config.defaultReasoningEffort;
+  const rawEffort =
+    (typeof args.reasoning_effort === "string" && args.reasoning_effort.trim()) ||
+    (typeof entry.defaultReasoningEffort === "string" && entry.defaultReasoningEffort.trim()) ||
+    (typeof config.defaultReasoningEffort === "string" && config.defaultReasoningEffort.trim()) ||
+    "";
+  const effectiveReasoningEffort = rawEffort ? rawEffort.toLowerCase() : "";
+
+  // Enforce safe max_tokens floor for medium/high/xhigh reasoning so internal reasoning doesn't exhaust output budget.
+  if (effectiveReasoningEffort && effectiveReasoningEffort !== "low") {
+    const effortFloor =
+      effectiveReasoningEffort === "xhigh"
+        ? 65536
+        : effectiveReasoningEffort === "high"
+          ? 32768
+          : effectiveReasoningEffort === "medium"
+            ? 16384
+            : 0;
+    if (effortFloor > 0 && effectiveMaxTokens < effortFloor) {
+      effectiveMaxTokens = effortFloor;
+    }
+  }
 
   const joined = messages.map((m) => String(m.content || "")).join("\n");
   const estPromptTokens = estimateTokens(joined);
@@ -1294,8 +1805,9 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
 
   if (entry.contextWindow && estPromptTokens > 0) {
     const headroom = entry.contextWindow - estPromptTokens - 2048;
-    if (headroom > 4096 && effectiveMaxTokens > headroom) {
-      effectiveMaxTokens = headroom;
+    const clampedHeadroom = Math.max(256, headroom);
+    if (effectiveMaxTokens > clampedHeadroom) {
+      effectiveMaxTokens = clampedHeadroom;
     }
   }
 
@@ -1352,6 +1864,15 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
   if (fileMeta?.skipped?.length) {
     warnings.push(`Auto-skipped ${fileMeta.skipped.length} non-code/ignored/binary item(s).`);
   }
+  if (
+    /hexide\.fun/i.test(String(entry.baseUrl || "")) &&
+    requestBytes > 20_000 &&
+    effectiveReasoningEffort === "xhigh"
+  ) {
+    warnings.push(
+      "Large payload (>20 KB) with reasoning_effort=xhigh on hexide.fun risks Cloudflare 100s HTTP 524 TTFB timeouts; consider high/medium effort, smaller shards, or subq-savant-1.4."
+    );
+  }
 
   return {
     body,
@@ -1373,23 +1894,133 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
 async function prepareCall(args) {
   const config = loadConfig();
   const models = config.models || {};
-  const modelKey = args.model || config.defaultModel || Object.keys(models)[0];
+
+  const hasSessionId =
+    args.session_id !== undefined && args.session_id !== null && String(args.session_id).trim() !== "";
+  let sessionMeta = null;
+  let existing = null;
+  let sessionId = null;
+  const resetSession = args.reset_session === true;
+
+  if (hasSessionId) {
+    sessionId = validateSessionId(args.session_id);
+    if (!resetSession) {
+      existing = await loadSession(sessionId);
+    }
+  }
+
+  const explicitModel = typeof args.model === "string" && args.model.trim() !== "" ? args.model.trim() : null;
+  const modelKey = explicitModel || existing?.model || config.defaultModel || Object.keys(models)[0];
   const entry = models[modelKey];
   if (!entry) {
     throw new Error(`Unknown model "${modelKey}". Available: ${Object.keys(models).join(", ")}`);
   }
-  const fileMeta = await resolveAndBuildUserContent(args.prompt, args.file_paths);
+
+  const sessionWarnings = [];
+  let effectiveSystem = null;
+  if (hasSessionId) {
+    if (existing) {
+      effectiveSystem = existing.system ?? null;
+      if (
+        typeof args.system === "string" &&
+        args.system.length > 0 &&
+        args.system !== (existing.system ?? "")
+      ) {
+        sessionWarnings.push(
+          `Ignored conflicting system prompt for session "${sessionId}" to preserve prefix-cache (pass reset_session: true to change system prompt).`
+        );
+      }
+      if (explicitModel && existing.model && explicitModel !== existing.model) {
+        sessionWarnings.push(
+          `Switched model in session "${sessionId}" from "${existing.model}" to "${explicitModel}"; prefix-cache may miss on the new model.`
+        );
+      }
+    } else {
+      effectiveSystem = typeof args.system === "string" && args.system.length > 0 ? args.system : null;
+    }
+  } else {
+    effectiveSystem = typeof args.system === "string" && args.system.length > 0 ? args.system : null;
+  }
+
+  const priorAttached = existing ? existing.attached_files || [] : [];
+  const priorMessages = existing ? existing.messages || [] : [];
+  const fileMeta = await resolveAndBuildUserContent(args.prompt, args.file_paths, priorAttached);
+
   const messages = [];
-  if (args.system) {
-    messages.push({ role: "system", content: args.system });
+  if (effectiveSystem) {
+    messages.push({ role: "system", content: effectiveSystem });
+  }
+  for (const m of priorMessages) {
+    messages.push({ role: m.role, content: m.content });
   }
   messages.push({ role: "user", content: fileMeta.userContent });
+
   const plan = buildRequestPlan(entry, modelKey, messages, args, config, fileMeta);
-  return { config, models, modelKey, entry, messages, fileMeta, plan };
+  if (sessionWarnings.length > 0) {
+    plan.warnings.push(...sessionWarnings);
+  }
+
+  if (hasSessionId) {
+    sessionMeta = {
+      session_id: sessionId,
+      existed: Boolean(existing),
+      reset: resetSession,
+      effectiveSystem,
+      userContent: fileMeta.userContent,
+      newlyAttached: fileMeta.newlyAttached || [],
+      historyCount: priorMessages.length,
+      previouslyAttached: priorAttached.length,
+      baseUpdatedAt: existing?.updatedAt || null,
+    };
+  }
+
+  return { config, models, modelKey, explicitModel: Boolean(explicitModel), entry, messages, fileMeta, plan, sessionMeta };
+}
+
+async function commitSessionTurn(prepared, callRes) {
+  if (!prepared?.sessionMeta) return null;
+  const now = new Date().toISOString();
+  const { session_id, reset, effectiveSystem, userContent, newlyAttached } = prepared.sessionMeta;
+  const cleanAssistant = stripReasoningBlocks(callRes?._assistantContent ?? "");
+  let session = reset ? null : await loadSession(session_id);
+  // Avoid poisoning session history with an empty assistant turn (e.g. reasoning exhausted max_tokens).
+  if (!cleanAssistant) {
+    return session;
+  }
+  const actualModel = callRes?._actualModel || callRes?._usage?.model || prepared.modelKey;
+  if (!session) {
+    session = {
+      session_id,
+      model: actualModel,
+      system: effectiveSystem ?? null,
+      messages: [],
+      attached_files: [],
+      cachedTokens: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+  } else if (prepared.explicitModel || callRes?._providerDeadFallback) {
+    session.model = actualModel;
+  }
+  session.messages.push({ role: "user", content: userContent });
+  session.messages.push({ role: "assistant", content: cleanAssistant });
+  const existingKeys = new Set(session.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
+  for (const fileEntry of newlyAttached) {
+    const normEntry = String(fileEntry).replace(/\\/g, "/");
+    if (!existingKeys.has(normEntry.toLowerCase())) {
+      session.attached_files.push(normEntry);
+      existingKeys.add(normEntry.toLowerCase());
+    }
+  }
+  session.cachedTokens = (Number(session.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
+  session.updatedAt = now;
+  sessions.set(session_id, session);
+  await persistSession(session);
+  return session;
 }
 
 function formatDryRunReport(prepared) {
-  const { modelKey, entry, fileMeta, plan } = prepared;
+  const { modelKey, entry, fileMeta, plan, sessionMeta } = prepared;
   return {
     dry_run: true,
     model: modelKey,
@@ -1412,12 +2043,21 @@ function formatDryRunReport(prepared) {
     attached_files: fileMeta.attached,
     skipped_count: fileMeta.skipped.length,
     skipped_files: fileMeta.skipped,
+    ...(sessionMeta
+      ? {
+          session_id: sessionMeta.session_id,
+          session_existed: sessionMeta.existed,
+          reset_session: sessionMeta.reset,
+          history_messages: sessionMeta.historyCount,
+          previously_attached_files: sessionMeta.previouslyAttached,
+        }
+      : {}),
   };
 }
 
-// ctx: { signal, maxRetries, backoffBaseMs, jitter, slowSkipMs, includeReasoning, source, jobId, fileMeta }
+// ctx: { signal, maxRetries, backoffBaseMs, jitter, slowSkipMs, includeReasoning, source, jobId, fileMeta, plan }
 async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
-  const plan = buildRequestPlan(entry, modelKey, messages, args, config, ctx.fileMeta || null);
+  const plan = ctx.plan || buildRequestPlan(entry, modelKey, messages, args, config, ctx.fileMeta || null);
   if (plan.errors.length > 0) {
     throw new Error(plan.errors[0]);
   }
@@ -1428,6 +2068,7 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
   const effectiveMaxTokens = plan.effectiveMaxTokens;
 
   const startedAt = Date.now();
+  const dispatcher = ctx.useLongDispatcher ? await getAsyncDispatcher() : undefined;
   const fetchOpts = {
     method: "POST",
     headers: {
@@ -1436,14 +2077,18 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
     },
     body: serialized,
   };
-
-  const result = await fetchWithRetries(`${baseUrl}/chat/completions`, fetchOpts, {
+  const retryOpts = {
     maxRetries: ctx.maxRetries,
     backoffBaseMs: ctx.backoffBaseMs,
     jitter: ctx.jitter,
     slowSkipMs: ctx.slowSkipMs,
+    slowMaxRetries: ctx.slowMaxRetries,
+    hasFallback: ctx.hasFallback,
     signal: ctx.signal,
-  });
+    dispatcher,
+  };
+
+  const result = await fetchWithRetries(`${baseUrl}/chat/completions`, fetchOpts, retryOpts);
   let finalResult = result;
   // Some gateways reject stream_options; retry once without it.
   if (
@@ -1454,20 +2099,21 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
   ) {
     delete body.stream_options;
     serialized = JSON.stringify(body);
-    finalResult = await fetchWithRetries(`${baseUrl}/chat/completions`, { ...fetchOpts, body: serialized }, {
-      maxRetries: ctx.maxRetries,
-      backoffBaseMs: ctx.backoffBaseMs,
-      jitter: ctx.jitter,
-      slowSkipMs: ctx.slowSkipMs,
-      signal: ctx.signal,
-    });
+    finalResult = await fetchWithRetries(`${baseUrl}/chat/completions`, { ...fetchOpts, body: serialized }, retryOpts);
   }
   return finishInvoke(finalResult, { entry, modelKey, startedAt, effectiveMaxTokens, ctx });
 }
 
 function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, ctx }) {
   if (!result.ok) {
-    throw new Error(`Gateway HTTP ${result.status}: ${cleanErrorBody(result.rawText)}`);
+    const clean = cleanErrorBody(result.rawText);
+    const cf524Hint =
+      result.status === 524
+        ? " (Cloudflare ~100s TTFB timeout — lower reasoning_effort to medium/high, split file_paths, or use gpt-6.2-sol / subq-savant-1.4)"
+        : "";
+    const err = new Error(`Gateway HTTP ${result.status}: ${clean}${cf524Hint}`);
+    err.httpStatus = result.status;
+    throw err;
   }
 
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -1478,6 +2124,9 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
   let usageObj = null;
 
   if (result.sse) {
+    if (!result.sse.content && !result.sse.finishReason) {
+      throw new Error("Gateway returned empty SSE stream (0 content, no finish_reason)");
+    }
     content = result.sse.content;
     reasoning = result.sse.reasoning;
     finishReason = result.sse.finishReason || "?";
@@ -1491,7 +2140,10 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
       throw new Error(`Gateway returned non-JSON body: ${cleanErrorBody(result.rawText, 200)}`);
     }
     if (data.error) {
-      throw new Error(`Gateway error: ${data.error.message || JSON.stringify(data.error)}`);
+      const jsonErr = new Error(`Gateway error: ${data.error.message || JSON.stringify(data.error)}`);
+      const errStatus = Number(data.error.status ?? data.error.statusCode ?? data.error.code);
+      if (Number.isFinite(errStatus)) jsonErr.httpStatus = errStatus;
+      throw jsonErr;
     }
     const choice = data.choices?.[0];
     if (!choice) {
@@ -1504,7 +2156,7 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
     reasoning = choice.message?.reasoning ?? choice.message?.reasoning_content ?? "";
     finishReason = choice.finish_reason ?? "?";
     modelName = data.model || modelKey;
-    usageObj = data.usage;
+    usageObj = data.usage || data.usageMetadata || null;
   }
 
   const hasReadableReasoning =
@@ -1539,9 +2191,9 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
 
   let warning = "";
   if (!content.trim() && finishReason === "length") {
-    const comp = usageObj?.completion_tokens;
+    const comp = norm?.completionTokens;
     if (typeof comp === "number" && comp < effectiveMaxTokens) {
-      warning = `[WARNING: Hit upstream context ceiling (prompt=${usageObj?.prompt_tokens ?? "?"} + completion=${comp}). Shrink/chunk input files rather than raising max_tokens.]`;
+      warning = `[WARNING: Hit upstream context ceiling (prompt=${norm?.promptTokens ?? "?"} + completion=${comp}). Shrink/chunk input files rather than raising max_tokens.]`;
     } else {
       warning = `[WARNING: Model exhausted max_tokens=${effectiveMaxTokens} on internal reasoning before producing text. Retry with higher max_tokens or start_external_task.]`;
     }
@@ -1554,6 +2206,7 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
   return {
     content: [{ type: "text", text: `${warning}${bodyText}${usage}` }],
     _usage: usageRecord,
+    _assistantContent: stripReasoningBlocks(content),
   };
 }
 
@@ -1563,23 +2216,52 @@ function isHopViable(entry, key, messages, args, config) {
   return plan.errors.length === 0;
 }
 
-function findNextViableFallback(startKey, models, visited, messages, args, config) {
-  let cursor = models[startKey]?.fallbackModel;
-  const localSeen = new Set(visited);
-  while (cursor && models[cursor] && !localSeen.has(cursor)) {
-    localSeen.add(cursor);
-    if (isHopViable(models[cursor], cursor, messages, args, config)) {
-      return cursor;
+function normalizeFallbackList(fb) {
+  if (Array.isArray(fb)) {
+    return fb.map((s) => String(s || "").trim()).filter(Boolean);
+  }
+  if (typeof fb === "string" && fb.trim()) {
+    return [fb.trim()];
+  }
+  return [];
+}
+
+function enqueueFallbacks(key, models, queue, seen) {
+  for (const next of normalizeFallbackList(models[key]?.fallbackModel)) {
+    if (!seen.has(next)) {
+      seen.add(next);
+      queue.push(next);
     }
-    cursor = models[cursor].fallbackModel;
+  }
+}
+
+function providerKey(entry) {
+  const baseUrl = String(entry?.baseUrl || "").trim().replace(/\/+$/, "");
+  const apiKey = String(entry?.apiKey || "").trim();
+  return `${baseUrl}::${apiKey}`;
+}
+
+function findNextViableFallback(queue, seen, models, messages, args, config, deadProviders = null) {
+  while (queue.length > 0) {
+    const candidate = queue.shift();
+    if (!candidate || !models[candidate]) continue;
+    const entry = models[candidate];
+    if (
+      (!deadProviders || !deadProviders.has(providerKey(entry))) &&
+      isHopViable(entry, candidate, messages, args, config)
+    ) {
+      return candidate;
+    }
+    enqueueFallbacks(candidate, models, queue, seen);
   }
   return null;
 }
 
 /**
- * Calls a model with multi-hop fallback guarded by a visited set (gateways.json may contain cycles,
+ * Calls a model with multi-hop fallback guarded by a persistent BFS queue and seen set (gateways.json may contain cycles,
  * e.g. gpt-6.2-astra-free <-> gpt-6.2-sol-free). Skips fallbacks that cannot accept the payload
- * (e.g. eide.pro 8KB limit) so large payloads keep 100% of their deadline budget.
+ * (e.g. eide.pro 8KB limit) or share a provider/key that failed with HTTP 401/402/403 so large payloads keep 100% of their
+ * deadline budget and jump straight to an alternate provider, while preserving unvisited siblings across hops.
  * opts: { deadlineMs, maxRetries, backoffBaseMs, jitter, slowSkipMs, hopShare, prepared }
  */
 async function callExternalModel(args, opts = {}) {
@@ -1597,14 +2279,16 @@ async function callExternalModel(args, opts = {}) {
     deadlineMs
   );
 
-  const visited = new Set();
+  const seen = new Set([modelKey]);
+  const queue = [];
+  const deadProviders = new Set();
   const failures = [];
   let currentKey = modelKey;
   try {
-    while (currentKey && models[currentKey] && !visited.has(currentKey)) {
-      visited.add(currentKey);
+    while (currentKey && models[currentKey]) {
+      enqueueFallbacks(currentKey, models, queue, seen);
       const currentEntry = models[currentKey];
-      const nextKey = findNextViableFallback(currentKey, models, visited, messages, args, config);
+      const nextKey = findNextViableFallback(queue, seen, models, messages, args, config, deadProviders);
       const hasNext = Boolean(nextKey);
 
       // Leave budget for a viable fallback only: cap this hop to a share of the remaining shared deadline
@@ -1619,10 +2303,14 @@ async function callExternalModel(args, opts = {}) {
           backoffBaseMs: opts.backoffBaseMs,
           jitter: opts.jitter,
           slowSkipMs: opts.slowSkipMs,
+          slowMaxRetries: opts.slowMaxRetries,
+          hasFallback: hasNext,
+          useLongDispatcher: opts.useLongDispatcher,
           includeReasoning: args.include_reasoning === true,
           source: opts.source,
           jobId: opts.jobId,
           fileMeta,
+          plan: currentKey === modelKey ? plan : undefined,
         });
         const rawText = res.content?.[0]?.text ?? "";
         const finalText =
@@ -1637,12 +2325,24 @@ async function callExternalModel(args, opts = {}) {
         return {
           _usage: res._usage,
           _spill: spilled,
+          _assistantContent: res._assistantContent,
+          _actualModel: currentKey,
+          _fallbackUsed: failures.length > 0,
+          _providerDeadFallback: failures.length > 0 && deadProviders.size > 0,
           content: [{ type: "text", text: spilled.text }],
         };
       } catch (err) {
         failures.push({ key: currentKey, message: String(err?.message || err) });
         if (controller.signal.aborted) break;
-        currentKey = nextKey;
+        if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus)) {
+          deadProviders.add(providerKey(currentEntry));
+        }
+        if (nextKey && models[nextKey] && deadProviders.has(providerKey(models[nextKey]))) {
+          enqueueFallbacks(nextKey, models, queue, seen);
+          currentKey = findNextViableFallback(queue, seen, models, messages, args, config, deadProviders);
+        } else {
+          currentKey = nextKey;
+        }
       }
     }
   } finally {
@@ -1654,7 +2354,16 @@ async function callExternalModel(args, opts = {}) {
 }
 
 const SYNC_OPTS = { deadlineMs: SYNC_DEADLINE_MS, maxRetries: 2, backoffBaseMs: 1000, jitter: false, slowSkipMs: 45_000 };
-const ASYNC_OPTS = { deadlineMs: ASYNC_DEADLINE_MS, maxRetries: 4, backoffBaseMs: 2000, jitter: true, slowSkipMs: 0, hopShare: 0.6 };
+const ASYNC_OPTS = {
+  deadlineMs: ASYNC_DEADLINE_MS,
+  maxRetries: 4,
+  backoffBaseMs: 2000,
+  jitter: true,
+  slowSkipMs: 90_000,
+  slowMaxRetries: 1,
+  hopShare: 0.9,
+  useLongDispatcher: true,
+};
 
 function describeJob(id, j) {
   if (!j) return { job_id: id, status: "unknown" };
@@ -1683,12 +2392,13 @@ function describeJob(id, j) {
 // Long-poll: blocks (without polling loops) until jobs finish via Promise.race, up to waitMs.
 async function collectJobs(ids, waitMs, mode) {
   const loaded = await Promise.all(ids.map((id) => loadJob(id)));
+  const known = loaded.filter(Boolean);
   if (waitMs > 0) {
     const deadline = Date.now() + waitMs;
     while (true) {
-      const running = loaded.filter((j) => j && j.status === "running");
+      const running = known.filter((j) => j.status === "running");
       if (running.length === 0) break;
-      if (mode === "any" && running.length < loaded.length) break;
+      if (mode === "any" && running.length < known.length) break;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       let timer;
@@ -1713,17 +2423,19 @@ function parseWaitSeconds(raw, fallback) {
   return Math.min(MAX_WAIT_SECONDS, Math.max(0, n));
 }
 
-function runningInstruction(jobIds, waitedSec) {
+function runningInstruction(jobIds, waitedSec, isStart = true) {
   const ids = JSON.stringify(jobIds);
   const lead =
     waitedSec > 0
       ? `CRITICAL: Still running after waiting ${Math.round(waitedSec)}s.`
-      : "CRITICAL: Started in background (wait_seconds: 0).";
+      : isStart
+        ? "CRITICAL: Started in background (wait_seconds: 0)."
+        : "CRITICAL: Task is still running (peeked with wait_seconds: 0).";
   return `${lead} Do NOT end your turn, do NOT write 'checking back later', and do NOT use schedule(). Your very next tool call must be get_external_task({ job_ids: ${ids}, wait_seconds: 120 }) (after starting any other parallel jobs, include all their job_ids); repeat while status is running.`;
 }
 
 // Shapes a single-job MCP result (shared by start_external_task and get_external_task).
-function singleJobResponse(r, extra = {}, waitedSec = 0) {
+function singleJobResponse(r, extra = {}, waitedSec = 0, isStart = true) {
   if (r.status === "unknown") {
     return { isError: true, content: [{ type: "text", text: `Unknown job_id: ${r.job_id}` }] };
   }
@@ -1735,7 +2447,7 @@ function singleJobResponse(r, extra = {}, waitedSec = 0) {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ ...r, ...extra, next_step: runningInstruction([r.job_id], waitedSec) }),
+          text: JSON.stringify({ ...r, ...extra, next_step: runningInstruction([r.job_id], waitedSec, isStart) }),
         },
       ],
     };
@@ -1743,8 +2455,8 @@ function singleJobResponse(r, extra = {}, waitedSec = 0) {
   return { content: [{ type: "text", text: r.output ?? "" }] };
 }
 
-function startBackgroundJob(args, prepared) {
-  const resolvedModel = prepared.modelKey;
+function startBackgroundJob(args, prepared, sessionId = null) {
+  const resolvedModel = prepared?.modelKey || args.model || loadConfig().defaultModel || "?";
   const jobId = crypto.randomUUID().slice(0, 8);
   const job = {
     id: jobId,
@@ -1764,7 +2476,29 @@ function startBackgroundJob(args, prepared) {
   jobs.set(jobId, job);
   void persistJob(job);
 
-  job.promise = callExternalModel(args, { ...ASYNC_OPTS, source: "task", jobId, prepared })
+  const runTask = async () => {
+    let activePrepared = prepared;
+    if (sessionId) {
+      const current = await loadSession(sessionId);
+      const currentUpdated = current?.updatedAt || null;
+      if (!activePrepared || activePrepared.sessionMeta?.baseUpdatedAt !== currentUpdated) {
+        activePrepared = await prepareCall(args);
+      }
+      job.model = activePrepared.modelKey;
+    }
+    const res = await callExternalModel(args, { ...ASYNC_OPTS, source: "task", jobId, prepared: activePrepared });
+    if (res._actualModel) {
+      job.model = res._actualModel;
+    }
+    if (sessionId) {
+      await commitSessionTurn(activePrepared, res);
+    }
+    return res;
+  };
+
+  const execPromise = sessionId ? withSessionLock(sessionId, runTask) : runTask();
+
+  job.promise = execPromise
     .then((res) => {
       job.status = "done";
       job.text = res.content?.[0]?.text ?? "";
@@ -1786,6 +2520,30 @@ function startBackgroundJob(args, prepared) {
     })
     .catch(() => {});
   return { jobId, resolvedModel };
+}
+
+async function runSyncAsk(args, opts = {}) {
+  const hasSessionId =
+    args.session_id !== undefined && args.session_id !== null && String(args.session_id).trim() !== "";
+  if (hasSessionId) {
+    const sid = validateSessionId(args.session_id);
+    if (args.dry_run === true) {
+      const prepared = await prepareCall(args);
+      return { dryRun: true, report: formatDryRunReport(prepared) };
+    }
+    return withSessionLock(sid, async () => {
+      const prepared = await prepareCall(args);
+      const result = await callExternalModel(args, { ...SYNC_OPTS, source: opts.source || "ask", prepared });
+      const session = await commitSessionTurn(prepared, result);
+      return { dryRun: false, result, session, prepared };
+    });
+  }
+  const prepared = await prepareCall(args);
+  if (args.dry_run === true) {
+    return { dryRun: true, report: formatDryRunReport(prepared) };
+  }
+  const result = await callExternalModel(args, { ...SYNC_OPTS, source: opts.source || "ask", prepared });
+  return { dryRun: false, result, session: null, prepared };
 }
 
 function withPricingMeta(config) {
@@ -1826,7 +2584,9 @@ async function listJobsForUi(limit = 50) {
     // JOBS_DIR may not exist yet
   }
   const now = Date.now();
-  const list = [...merged.values()]
+  const allJobs = [...merged.values()];
+  const activeCount = allJobs.filter((j) => j.status === "running").length;
+  const list = allJobs
     .sort((a, b) => Date.parse(b.startedAt || 0) - Date.parse(a.startedAt || 0))
     .slice(0, limit)
     .map((j) => {
@@ -1848,7 +2608,6 @@ async function listJobsForUi(limit = 50) {
         error: j.error || null,
       };
     });
-  const activeCount = list.filter((j) => j.status === "running").length;
   return { activeCount, jobs: list };
 }
 
@@ -1977,6 +2736,149 @@ async function handleRequest(msg) {
         return;
       }
 
+      if (name === "app_get_sessions") {
+        const list = (await loadAllSessions()).map(summarizeSession);
+        sendResult(id, {
+          content: [{ type: "text", text: `${list.length} session(s)` }],
+          structuredContent: { sessions: list },
+        });
+        return;
+      }
+
+      if (name === "app_get_session_history") {
+        const sid = validateSessionId(args.session_id);
+        const session = await loadSession(sid);
+        if (!session) {
+          throw new Error(`Session not found: "${sid}"`);
+        }
+        sendResult(id, {
+          content: [{ type: "text", text: JSON.stringify(session, null, 2) }],
+          structuredContent: { session },
+        });
+        return;
+      }
+
+      if (name === "app_clear_session") {
+        const updated = await clearSession(args.session_id);
+        const list = (await loadAllSessions()).map(summarizeSession);
+        sendResult(id, {
+          content: [{ type: "text", text: `Cleared session "${updated.session_id}"` }],
+          structuredContent: { session: updated, sessions: list },
+        });
+        return;
+      }
+
+      if (name === "app_delete_session") {
+        const res = await deleteSession(args.session_id);
+        const list = (await loadAllSessions()).map(summarizeSession);
+        sendResult(id, {
+          content: [{ type: "text", text: res.deleted ? `Deleted session "${res.session_id}"` : `Session "${res.session_id}" not found` }],
+          structuredContent: { ...res, sessions: list },
+        });
+        return;
+      }
+
+      if (name === "app_send_session_message") {
+        const sid = validateSessionId(args.session_id);
+        const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        if (!prompt) {
+          throw new Error("prompt must be a non-empty string.");
+        }
+        const out = await runSyncAsk(
+          {
+            session_id: sid,
+            prompt,
+            ...(args.model ? { model: args.model } : {}),
+            ...(args.system ? { system: args.system } : {}),
+            ...(args.reasoning_effort ? { reasoning_effort: args.reasoning_effort } : {}),
+            ...(args.reset_session === true ? { reset_session: true } : {}),
+            inline: true,
+          },
+          { source: "ui_chat" }
+        );
+        const list = (await loadAllSessions()).map(summarizeSession);
+        sendResult(id, {
+          content: out.result.content,
+          structuredContent: {
+            reply: out.result._assistantContent ?? "",
+            usage: out.result._usage ?? null,
+            session: out.session,
+            sessions: list,
+          },
+        });
+        return;
+      }
+
+      if (name === "manage_external_session") {
+        const action = String(args.action || "").trim();
+        if (action === "list") {
+          const list = (await loadAllSessions()).map(summarizeSession);
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify(list, null, 2) }],
+            structuredContent: { sessions: list },
+          });
+          return;
+        }
+        if (action === "get_history") {
+          const sid = validateSessionId(args.session_id);
+          const session = await loadSession(sid);
+          if (!session) {
+            throw new Error(`Session not found: "${sid}"`);
+          }
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify(session, null, 2) }],
+            structuredContent: { session },
+          });
+          return;
+        }
+        if (action === "clear") {
+          const updated = await clearSession(args.session_id);
+          const summary = summarizeSession(updated);
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify({ cleared: true, session: summary }, null, 2) }],
+            structuredContent: { cleared: true, session: summary },
+          });
+          return;
+        }
+        if (action === "delete") {
+          const res = await deleteSession(args.session_id);
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+          });
+          return;
+        }
+        if (action === "send") {
+          const sid = validateSessionId(args.session_id);
+          const prompt = typeof args.prompt === "string" ? args.prompt : "";
+          if (!prompt.trim()) {
+            throw new Error("manage_external_session action 'send' requires a non-empty prompt.");
+          }
+          const out = await runSyncAsk(
+            {
+              session_id: sid,
+              prompt,
+              ...(args.model ? { model: args.model } : {}),
+              ...(args.system ? { system: args.system } : {}),
+              ...(Array.isArray(args.file_paths) ? { file_paths: args.file_paths } : {}),
+              ...(args.reasoning_effort ? { reasoning_effort: args.reasoning_effort } : {}),
+              ...(args.reset_session === true ? { reset_session: true } : {}),
+              ...(args.inline === true ? { inline: true } : {}),
+            },
+            { source: "session_send" }
+          );
+          sendResult(id, {
+            content: out.result.content,
+            structuredContent: {
+              session: out.session ? summarizeSession(out.session) : null,
+              usage: out.result._usage ?? null,
+            },
+          });
+          return;
+        }
+        throw new Error(`Unknown manage_external_session action: "${action}"`);
+      }
+
       if (name === "app_set_defaults") {
         const config = loadConfig();
         if (args.defaultModel && config.models?.[args.defaultModel]) {
@@ -1997,28 +2899,43 @@ async function handleRequest(msg) {
       }
 
       if (name === "app_save_model") {
+        const alias = String(args.alias || "").trim();
+        const baseUrl = String(args.baseUrl || "").trim();
+        if (!alias) {
+          throw new Error("Model alias must not be blank.");
+        }
+        if (!baseUrl) {
+          throw new Error("Model baseUrl must not be blank.");
+        }
         const config = loadConfig();
         config.models = config.models || {};
-        const lookupKey = args.previousAlias || args.alias;
+        const prevAlias = typeof args.previousAlias === "string" ? args.previousAlias.trim() : "";
+        const lookupKey = prevAlias || alias;
         const prev = config.models[lookupKey] || {};
         const entry = {
-          baseUrl: String(args.baseUrl).trim(),
+          baseUrl,
           apiKey: args.clearApiKey
             ? ""
             : args.apiKey
               ? String(args.apiKey).trim()
               : prev.apiKey || "",
-          model: (args.model && String(args.model).trim()) || args.alias,
+          model: (args.model && String(args.model).trim()) || prev.model || alias,
           apiType: prev.apiType || "chat_completions",
         };
         if (typeof args.contextWindow === "number" && args.contextWindow > 0) {
-          entry.contextWindow = args.contextWindow;
+          entry.contextWindow = Math.trunc(args.contextWindow);
+        } else if (args.contextWindow === undefined && prev.contextWindow) {
+          entry.contextWindow = prev.contextWindow;
         }
         if (typeof args.defaultMaxTokens === "number" && args.defaultMaxTokens >= 256) {
-          entry.defaultMaxTokens = args.defaultMaxTokens;
+          entry.defaultMaxTokens = Math.trunc(args.defaultMaxTokens);
+        } else if (args.defaultMaxTokens === undefined && prev.defaultMaxTokens) {
+          entry.defaultMaxTokens = prev.defaultMaxTokens;
         }
-        if (args.defaultReasoningEffort) {
-          entry.defaultReasoningEffort = args.defaultReasoningEffort;
+        if (typeof args.defaultReasoningEffort === "string" && args.defaultReasoningEffort.trim()) {
+          entry.defaultReasoningEffort = args.defaultReasoningEffort.trim();
+        } else if (args.defaultReasoningEffort === undefined && prev.defaultReasoningEffort) {
+          entry.defaultReasoningEffort = prev.defaultReasoningEffort;
         }
         if (typeof args.maxRequestBytes === "number" && args.maxRequestBytes > 0) {
           entry.maxRequestBytes = Math.trunc(args.maxRequestBytes);
@@ -2030,8 +2947,18 @@ async function handleRequest(msg) {
         } else if (args.maxPromptTokens === undefined && prev.maxPromptTokens) {
           entry.maxPromptTokens = prev.maxPromptTokens;
         }
-        if (args.fallbackModel && String(args.fallbackModel).trim()) {
-          entry.fallbackModel = String(args.fallbackModel).trim();
+        if (args.fallbackModel === undefined) {
+          if (prev.fallbackModel !== undefined) entry.fallbackModel = prev.fallbackModel;
+        } else if (Array.isArray(args.fallbackModel)) {
+          const list = args.fallbackModel.map((s) => String(s || "").trim()).filter(Boolean);
+          if (list.length > 0) entry.fallbackModel = list;
+        } else if (typeof args.fallbackModel === "string" && args.fallbackModel.trim()) {
+          const parts = args.fallbackModel
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (parts.length > 1) entry.fallbackModel = parts;
+          else if (parts.length === 1) entry.fallbackModel = parts[0];
         }
         if (prev.streamUsage === false) entry.streamUsage = false;
         if (args.pricing === undefined) {
@@ -2050,21 +2977,23 @@ async function handleRequest(msg) {
         }
         if (args.description !== undefined) {
           entry.description = String(args.description);
+        } else if (prev.description !== undefined) {
+          entry.description = prev.description;
         }
-        if (args.previousAlias && args.previousAlias !== args.alias) {
-          delete config.models[args.previousAlias];
-          if (config.defaultModel === args.previousAlias) {
-            config.defaultModel = args.alias;
+        if (prevAlias && prevAlias !== alias) {
+          delete config.models[prevAlias];
+          if (config.defaultModel === prevAlias) {
+            config.defaultModel = alias;
           }
         }
-        config.models[args.alias] = entry;
+        config.models[alias] = entry;
         if (args.setAsDefault) {
-          config.defaultModel = args.alias;
+          config.defaultModel = alias;
         }
         saveConfig(config);
         sendNotification("notifications/tools/list_changed", {});
         sendResult(id, {
-          content: [{ type: "text", text: `Saved ${args.alias}` }],
+          content: [{ type: "text", text: `Saved ${alias}` }],
           structuredContent: withPricingMeta(config),
         });
         return;
@@ -2194,41 +3123,62 @@ async function handleRequest(msg) {
           pricing: formatPricing(resolvePricing(v).pricing) || null,
           description: v.description,
           isDefault: k === config.defaultModel,
+          server_started_at: SESSION_STARTED_AT,
         }));
         sendResult(id, {
           content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+          structuredContent: { server_started_at: SESSION_STARTED_AT, models: summary },
         });
         return;
       }
 
       if (name === "ask_external_model") {
-        const prepared = await prepareCall(args);
-        if (args.dry_run === true) {
+        const out = await runSyncAsk(args, { source: "ask" });
+        if (out.dryRun) {
           sendResult(id, {
-            content: [{ type: "text", text: JSON.stringify(formatDryRunReport(prepared), null, 2) }],
+            content: [{ type: "text", text: JSON.stringify(out.report, null, 2) }],
           });
           return;
         }
-        const result = await callExternalModel(args, { ...SYNC_OPTS, source: "ask", prepared });
-        sendResult(id, { content: result.content });
+        sendResult(id, { content: out.result.content });
         return;
       }
 
       if (name === "start_external_task") {
         void pruneJobs();
         const { wait_seconds: rawWait, ...modelArgs } = args;
-        const prepared = await prepareCall(modelArgs);
+        const hasSessionId =
+          modelArgs.session_id !== undefined &&
+          modelArgs.session_id !== null &&
+          String(modelArgs.session_id).trim() !== "";
+        const sid = hasSessionId ? validateSessionId(modelArgs.session_id) : null;
+
         if (modelArgs.dry_run === true) {
+          const prepared = await prepareCall(modelArgs);
           sendResult(id, {
             content: [{ type: "text", text: JSON.stringify(formatDryRunReport(prepared), null, 2) }],
           });
           return;
         }
-        if (prepared.plan.errors.length > 0) {
-          throw new Error(prepared.plan.errors[0]);
+
+        let prepared = null;
+        if (sid && sessionLocks.has(sid)) {
+          // Concurrent task on the same session: validate explicit model synchronously, then prepare inside session lock.
+          const cfg = loadConfig();
+          if (modelArgs.model && !cfg.models?.[modelArgs.model]) {
+            throw new Error(
+              `Unknown model "${modelArgs.model}". Available: ${Object.keys(cfg.models || {}).join(", ")}`
+            );
+          }
+        } else {
+          prepared = await prepareCall(modelArgs);
+          if (prepared.plan.errors.length > 0) {
+            throw new Error(prepared.plan.errors[0]);
+          }
         }
+
         const waitSec = parseWaitSeconds(rawWait, DEFAULT_START_WAIT_SECONDS);
-        const { jobId, resolvedModel } = startBackgroundJob(modelArgs, prepared);
+        const { jobId, resolvedModel } = startBackgroundJob(modelArgs, prepared, sid);
         const out = await collectJobs([jobId], waitSec * 1000, "all");
         sendResult(id, singleJobResponse(out.results[0], { model: resolvedModel }, waitSec));
         return;
@@ -2267,12 +3217,12 @@ async function handleRequest(msg) {
           });
           return;
         }
-        const waitSec = parseWaitSeconds(args.wait_seconds, 0);
+        const waitSec = parseWaitSeconds(args.wait_seconds, DEFAULT_GET_WAIT_SECONDS);
         const mode = args.mode === "any" ? "any" : "all";
         const out = await collectJobs(ids, waitSec * 1000, mode);
 
         if (ids.length === 1) {
-          sendResult(id, singleJobResponse(out.results[0], {}, waitSec));
+          sendResult(id, singleJobResponse(out.results[0], {}, waitSec, false));
           return;
         }
         if (out.still_running?.length > 0) {
@@ -2302,18 +3252,29 @@ async function handleRequest(msg) {
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
+export { DEFAULT_START_WAIT_SECONDS, fetchWithRetries, getAsyncDispatcher };
 
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    const msg = JSON.parse(trimmed);
-    void handleRequest(msg);
-  } catch (err) {
-    sendError(null, -32700, "Parse error", err.message);
-  }
-});
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+
+if (isMain) {
+  void pruneJobs();
+  void loadAllSessions();
+  usageWriteChain = usageWriteChain.then(compactUsageFile).catch(() => {});
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const msg = JSON.parse(trimmed);
+      void handleRequest(msg);
+    } catch (err) {
+      sendError(null, -32700, "Parse error", err.message);
+    }
+  });
+}

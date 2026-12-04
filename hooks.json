@@ -20,6 +20,26 @@
             "timeout": 2
           }
         ]
+      },
+      {
+        "matcher": "mcp_external-models_external-models_get_external_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/ask-guard.mjs poll",
+            "timeout": 2
+          }
+        ]
+      },
+      {
+        "matcher": "schedule",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/ask-guard.mjs schedule",
+            "timeout": 2
+          }
+        ]
       }
     ]
   }

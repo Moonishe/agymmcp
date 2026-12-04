@@ -10,6 +10,10 @@
       "apiType": "chat_completions",
       "contextWindow": 1048576,
       "maxPromptTokens": 800000,
+      "fallbackModel": [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra"
+      ],
       "description": "SubQ Savant 1.4 (1,048,576 total token window; keep prompt <=800K for long outputs)"
     },
     "gpt-6.2-sol": {
@@ -18,7 +22,11 @@
       "model": "gpt-6.2-sol",
       "apiType": "chat_completions",
       "contextWindow": 1000000,
-      "fallbackModel": "gpt-6.2-sol-free",
+      "fallbackModel": [
+        "gpt-6.2-sol-free",
+        "gemini-4-neon",
+        "subq-savant-1.4"
+      ],
       "description": "GPT-6.2 Sol (1M context) via gateway.hexide.fun ($2/$0.10/$10; >272K: $4/$0.20/$15)",
       "pricing": {
         "input": 2,
@@ -40,7 +48,11 @@
       "model": "gpt-6.2-astra",
       "apiType": "chat_completions",
       "contextWindow": 1000000,
-      "fallbackModel": "gpt-6.2-astra-free",
+      "fallbackModel": [
+        "gpt-6.2-astra-free",
+        "gpt-6.2-sol",
+        "subq-savant-1.4"
+      ],
       "description": "GPT-6.2 Astra (1M context) via gateway.hexide.fun ($8/$0.40/$40; >272K: $16/$0.80/$60)",
       "pricing": {
         "input": 8,
@@ -62,6 +74,10 @@
       "model": "gemini-4-neon",
       "apiType": "chat_completions",
       "contextWindow": 1000000,
+      "fallbackModel": [
+        "gemini-4-hydrogen",
+        "gpt-6.2-sol"
+      ],
       "description": "Gemini 4 Neon (1M context) via gateway.hexide.fun ($2/$0.10/$10; >200K: $4/$0.20/$15)",
       "pricing": {
         "input": 2,
@@ -83,6 +99,10 @@
       "model": "gemini-4-hydrogen",
       "apiType": "chat_completions",
       "contextWindow": 1000000,
+      "fallbackModel": [
+        "gemini-4-neon",
+        "gpt-6.2-sol"
+      ],
       "description": "Gemini 4 Hydrogen (1M context) via gateway.hexide.fun ($1/$0.05/$5; >200K: $2/$0.10/$7)",
       "pricing": {
         "input": 1,

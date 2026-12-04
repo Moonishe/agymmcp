@@ -5,15 +5,17 @@
  * - Enforces gateway maxRequestBytes (e.g. 8 KB on eide.pro *-free) in BOTH sync and async modes.
  * - On synchronous ask_external_model calls:
  *   - Denies oversized payloads (>= 40KB) or xhigh + file attachments, redirecting to
- *     adaptive start_external_task (wait_seconds: 95).
+ *     adaptive start_external_task (wait_seconds: 135).
  *   - Downgrades "high" / "xhigh" -> "medium" when totalBytes >= 12KB or fileCount >= 2
  *     (and "xhigh" -> "high" on smaller sync prompts; unset -> "medium" when >= 6KB or >= 2 files).
- * - Coerces numeric string max_tokens and enforces max_tokens floor (>= 16384, >= 32768 on xhigh)
- *   AFTER any reasoning_effort downgrade, skipping the floor when effectiveEffort === "low".
+ * - Coerces numeric string max_tokens and enforces max_tokens floor (>= 16384, >= 32768 on high,
+ *   >= 65536 on xhigh) AFTER any reasoning_effort downgrade (resolving omitted effort from config),
+ *   skipping the floor when effectiveEffort === "low".
  * Always fails open on unexpected errors.
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,18 +23,48 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH =
   (process.env.EXTERNAL_MODELS_CONFIG_PATH || "").trim() ||
   path.resolve(__dirname, "..", "dist", "gateways.json");
+const DATA_DIR = path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "external-models");
+const JOBS_DIR =
+  (process.env.EXTERNAL_MODELS_JOBS_DIR || "").trim() || path.join(DATA_DIR, "jobs");
+const SESSIONS_DIR =
+  (process.env.EXTERNAL_MODELS_SESSIONS_DIR || "").trim() ||
+  ((process.env.EXTERNAL_MODELS_USAGE_FILE || "").trim()
+    ? path.join(path.dirname(process.env.EXTERNAL_MODELS_USAGE_FILE.trim()), "sessions")
+    : (process.env.EXTERNAL_MODELS_JOBS_DIR || "").trim()
+      ? path.join(path.dirname(process.env.EXTERNAL_MODELS_JOBS_DIR.trim()), "sessions")
+      : path.join(DATA_DIR, "sessions"));
+const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const FAIL_OPEN = JSON.stringify({ decision: "allow" });
 const DENY_REASON =
-  "Use start_external_task (adaptive wait_seconds: 95; call get_external_task only if status is running)";
+  "Use start_external_task (adaptive wait_seconds: 135; call get_external_task only if status is running)";
 const IGNORED_DIRS = new Set([
   "node_modules", "target", ".git", ".hg", ".svn", "dist", "build", "out",
   ".next", ".nuxt", ".turbo", ".cache", "coverage", "__pycache__", ".venv", "venv", "vendor",
+  ".idea", ".vscode",
 ]);
+const HARD_IGNORED_ROOT_DIRS = new Set(["node_modules", "target", ".git", ".hg", ".svn"]);
 const IGNORED_FILES = new Set([
   "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
   "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock", "go.sum",
 ]);
+const IGNORED_FILE_SUFFIXES = [".min.js", ".min.css", ".map", ".d.ts.map", ".tsbuildinfo"];
+const BINARY_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz", ".tif", ".tiff",
+  ".pdf", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+  ".exe", ".dll", ".so", ".dylib", ".pdb", ".obj", ".o", ".a", ".lib", ".wasm",
+  ".bin", ".dat", ".db", ".sqlite", ".sqlite3",
+  ".mp3", ".mp4", ".wav", ".flac", ".ogg", ".avi", ".mov", ".mkv", ".webm",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot",
+  ".pyc", ".pyo", ".class", ".jar", ".rlib", ".rmeta",
+]);
 const mode = process.argv[2] || "sync";
+
+function isIgnoredFile(lowerName, isFromWalk) {
+  if (IGNORED_FILES.has(lowerName)) return true;
+  if (BINARY_EXTS.has(path.extname(lowerName))) return true;
+  if (isFromWalk && IGNORED_FILE_SUFFIXES.some((sfx) => lowerName.endsWith(sfx))) return true;
+  return false;
+}
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -54,12 +86,76 @@ function loadConfigSafe() {
   }
 }
 
-function estimateDirBytes(rootDir, capFiles = 80) {
-  let total = 0;
-  let count = 0;
+function loadSessionSafe(rawSessionId) {
+  if (typeof rawSessionId !== "string") return null;
+  const id = rawSessionId.trim();
+  if (!id || id.includes("..") || !SESSION_ID_RX.test(id)) return null;
+  try {
+    const baseDir = path.resolve(SESSIONS_DIR);
+    const fp = path.resolve(baseDir, `${id}.json`);
+    if (!fp.startsWith(baseDir + path.sep)) return null;
+    const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function estimateSessionHistoryBytes(session) {
+  if (!session || !Array.isArray(session.messages)) return 0;
+  let bytes = 0;
+  for (const m of session.messages) {
+    if (!m || typeof m.content !== "string") continue;
+    bytes += Buffer.byteLength(JSON.stringify(m.content), "utf8") + 35;
+  }
+  return bytes;
+}
+
+function estimateFileJsonBytes(filePath, statSize) {
+  if (statSize <= 16_384) {
+    try {
+      const text = fs.readFileSync(filePath, "utf8");
+      return Buffer.byteLength(JSON.stringify(text), "utf8");
+    } catch {
+      // fall through to conservative margin
+    }
+  }
+  return Math.ceil(statSize * 1.1);
+}
+
+function splitGlobRoot(pattern) {
+  const norm = pattern.replace(/\\/g, "/");
+  const segs = norm.split("/");
+  const prefix = [];
+  for (let i = 0; i < segs.length; i += 1) {
+    if (/[*?[\]{}]/.test(segs[i])) {
+      const joined = prefix.length
+        ? prefix.length === 1 && /^[a-zA-Z]:$/.test(prefix[0])
+          ? `${prefix[0]}/`
+          : prefix.join("/") || "/"
+        : ".";
+      return {
+        root: joined,
+        relPattern: segs.slice(i).join("/"),
+      };
+    }
+    prefix.push(segs[i]);
+  }
+  return { root: norm, relPattern: "" };
+}
+
+function estimateDirBytes(
+  rootDir,
+  { capFiles = 80, capDirs = 200, capEntries = 4000, matcher = null, baseForMatch = rootDir } = {}
+) {
+  let bytes = 0;
+  let fileCount = 0;
+  let dirsVisited = 0;
+  let entriesScanned = 0;
   const stack = [rootDir];
-  while (stack.length > 0 && count < capFiles) {
+  while (stack.length > 0 && fileCount < capFiles && dirsVisited < capDirs && entriesScanned < capEntries) {
     const dir = stack.pop();
+    dirsVisited += 1;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -67,52 +163,104 @@ function estimateDirBytes(rootDir, capFiles = 80) {
       continue;
     }
     for (const ent of entries) {
-      if (count >= capFiles) break;
+      if (fileCount >= capFiles || entriesScanned >= capEntries) break;
+      entriesScanned += 1;
+      if (ent.isSymbolicLink()) continue;
       const lower = ent.name.toLowerCase();
       if (ent.isDirectory()) {
         if (!IGNORED_DIRS.has(lower)) stack.push(path.join(dir, ent.name));
       } else if (ent.isFile()) {
-        if (IGNORED_FILES.has(lower)) continue;
+        if (isIgnoredFile(lower, true)) continue;
+        const fullPath = path.join(dir, ent.name);
+        if (matcher) {
+          const relPosix = path.relative(baseForMatch, fullPath).split(path.sep).join("/");
+          if (!matcher(relPosix)) continue;
+        }
         try {
-          total += fs.statSync(path.join(dir, ent.name)).size;
-          count += 1;
+          bytes += estimateFileJsonBytes(fullPath, fs.statSync(fullPath).size);
+          fileCount += 1;
         } catch {
           // ignore
         }
       }
     }
   }
-  return total;
+  return { bytes, fileCount };
 }
 
-function estimateAttachmentBytes(filePaths) {
-  if (!Array.isArray(filePaths)) return 0;
-  let total = 0;
+function estimateAttachmentBytes(filePaths, alreadyAttached = []) {
+  if (!Array.isArray(filePaths)) return { bytes: 0, fileCount: 0 };
+  const attachedSet = new Set(
+    (Array.isArray(alreadyAttached) ? alreadyAttached : [])
+      .map((s) => String(s || "").trim().replace(/\\/g, "/").toLowerCase())
+      .filter(Boolean)
+  );
+  let bytes = 0;
+  let fileCount = 0;
   for (const spec of filePaths) {
     const raw = String(spec || "").trim();
     if (!raw) continue;
     const m = /^(.+):(\d+)-(\d+)$/.exec(raw);
     const filePath = m ? m[1] : raw;
+    if (attachedSet.size > 0 && (m || !/[*?[\]{}]/.test(filePath))) {
+      try {
+        const normAbs = path.resolve(filePath).replace(/\\/g, "/").toLowerCase();
+        const rangeKey = m ? `${normAbs}:${Math.max(1, Number(m[2]))}-${Math.max(1, Number(m[3]))}` : normAbs;
+        if (attachedSet.has(rangeKey) || attachedSet.has(normAbs)) {
+          continue;
+        }
+      } catch {
+        // fall through to normal estimation
+      }
+    }
     if (!m && /[*?[\]{}]/.test(filePath)) {
-      total += 4096;
+      try {
+        const { root, relPattern } = splitGlobRoot(filePath);
+        const absRoot = path.resolve(root);
+        if (HARD_IGNORED_ROOT_DIRS.has(path.basename(absRoot).toLowerCase())) {
+          continue;
+        }
+        const st = fs.statSync(absRoot);
+        if (st.isDirectory() && typeof path.matchesGlob === "function") {
+          const matcher = (relPosix) => path.matchesGlob(relPosix, relPattern);
+          const globEst = estimateDirBytes(absRoot, { matcher, baseForMatch: absRoot });
+          bytes += globEst.bytes;
+          fileCount += globEst.fileCount;
+          continue;
+        }
+      } catch {
+        // fall through to conservative estimate
+      }
+      bytes += 4096;
+      fileCount += 1;
       continue;
     }
     try {
       const stat = fs.statSync(filePath);
       if (stat.isDirectory()) {
-        total += estimateDirBytes(filePath);
+        if (HARD_IGNORED_ROOT_DIRS.has(path.basename(path.resolve(filePath)).toLowerCase())) {
+          continue;
+        }
+        const dirEst = estimateDirBytes(filePath);
+        bytes += dirEst.bytes;
+        fileCount += dirEst.fileCount;
       } else if (m) {
         const lines = Math.max(1, Number(m[3]) - Number(m[2]) + 1);
-        total += Math.min(stat.size, lines * 120);
+        bytes += Math.ceil(Math.min(stat.size, lines * 120) * 1.1);
+        fileCount += 1;
       } else {
         const lower = path.basename(filePath).toLowerCase();
-        if (!IGNORED_FILES.has(lower)) total += stat.size;
+        if (!isIgnoredFile(lower, false)) {
+          bytes += estimateFileJsonBytes(filePath, stat.size);
+          fileCount += 1;
+        }
       }
     } catch {
-      total += 2048;
+      bytes += 2048;
+      fileCount += 1;
     }
   }
-  return total;
+  return { bytes, fileCount };
 }
 
 function parseNumericToken(val) {
@@ -128,6 +276,34 @@ function parseNumericToken(val) {
   return null;
 }
 
+function isExternalModelPollPrompt(promptStr) {
+  if (!promptStr) return false;
+  if (/\b(?:get_external_task|wait_external_tasks|start_external_task|external[-_ ]models?|job_ids?)\b/i.test(promptStr)) {
+    return true;
+  }
+  const hasPollVerb = /\b(?:poll|polling)\b/i.test(promptStr) || /(?:провер|опрос)/i.test(promptStr);
+  if (hasPollVerb) {
+    if (/\b[0-9a-f]{8}\b/i.test(promptStr)) return true;
+    if (/\b(?:subq-savant|gpt-6\.2|gemini-4|savant|astra|sol|neon|hydrogen)\b/i.test(promptStr)) return true;
+    if (/^\s*poll\b.*\b(?:task|job|batch|chunk|review|model)s?\b/i.test(promptStr)) return true;
+    const cfg = loadConfigSafe();
+    const aliases = cfg?.models ? Object.keys(cfg.models) : [];
+    const lowerPrompt = promptStr.toLowerCase();
+    if (aliases.some((alias) => alias && lowerPrompt.includes(alias.toLowerCase()))) return true;
+  }
+  const hexIds = promptStr.match(/\b[0-9a-f]{8}\b/gi);
+  if (hexIds) {
+    for (const id of hexIds) {
+      try {
+        if (fs.existsSync(path.join(JOBS_DIR, `${id.toLowerCase()}.json`))) return true;
+      } catch {
+        // ignore fs errors
+      }
+    }
+  }
+  return false;
+}
+
 async function main() {
   const raw = await readStdin();
   if (!raw.trim()) {
@@ -141,6 +317,51 @@ async function main() {
     return;
   }
 
+  // Mode "poll": auto-enable long-poll wait_seconds: 120 when omitted on get_external_task,
+  // coerce numeric strings, and clamp to 0..150 (explicit wait_seconds: 0 is preserved).
+  if (mode === "poll") {
+    const rawWait = args.wait_seconds;
+    const isOmitted =
+      rawWait === undefined ||
+      rawWait === null ||
+      (typeof rawWait === "string" && rawWait.trim() === "");
+    if (isOmitted) {
+      process.stdout.write(JSON.stringify({ decision: "allow", overwrite: { wait_seconds: 120 } }));
+      return;
+    }
+    const parsedWait = parseNumericToken(rawWait);
+    if (parsedWait !== null) {
+      const clamped = Math.max(0, Math.min(150, parsedWait.num));
+      if (parsedWait.wasString || clamped !== rawWait) {
+        process.stdout.write(JSON.stringify({ decision: "allow", overwrite: { wait_seconds: clamped } }));
+        return;
+      }
+    }
+    process.stdout.write(FAIL_OPEN);
+    return;
+  }
+
+  // Mode "schedule": deny one-shot schedule() timers used to poll external-models jobs.
+  if (mode === "schedule") {
+    const isOneShot =
+      args.DurationSeconds !== undefined &&
+      args.DurationSeconds !== null &&
+      !args.CronExpression;
+    const promptStr = typeof args.Prompt === "string" ? args.Prompt : "";
+    if (isOneShot && isExternalModelPollPrompt(promptStr)) {
+      process.stdout.write(
+        JSON.stringify({
+          decision: "deny",
+          reason:
+            "Do not use schedule() to poll external-models tasks. Call get_external_task({ job_ids: [...], wait_seconds: 120 }) directly instead.",
+        })
+      );
+      return;
+    }
+    process.stdout.write(FAIL_OPEN);
+    return;
+  }
+
   // Always let dry_run pre-flight inspections execute unmodified
   if (args.dry_run === true) {
     process.stdout.write(FAIL_OPEN);
@@ -149,31 +370,43 @@ async function main() {
 
   const overwrite = {};
   const effort = typeof args.reasoning_effort === "string" ? args.reasoning_effort.trim().toLowerCase() : "";
-  const promptBytes = typeof args.prompt === "string" ? Buffer.byteLength(args.prompt, "utf8") : 0;
-  const systemBytes = typeof args.system === "string" ? Buffer.byteLength(args.system, "utf8") : 0;
-  const fileCount = Array.isArray(args.file_paths) ? args.file_paths.length : 0;
-  const attachBytes = estimateAttachmentBytes(args.file_paths);
-  const wrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 80 : 0;
-  const totalBytes = promptBytes + systemBytes + attachBytes + wrapperBytes;
-  const estRequestBytes = totalBytes + 200;
+  const existingSession =
+    args.reset_session === true ? null : loadSessionSafe(args.session_id);
+  const historyBytes = estimateSessionHistoryBytes(existingSession);
+  const effectiveSystem = existingSession
+    ? (typeof existingSession.system === "string" ? existingSession.system : "")
+    : (typeof args.system === "string" ? args.system : "");
+  // Use JSON-serialized byte length so escaped newlines/quotes/backslashes near 8 KB don't slip past eide.pro limit.
+  const promptBytes = typeof args.prompt === "string" ? Buffer.byteLength(JSON.stringify(args.prompt), "utf8") : 0;
+  const systemBytes = effectiveSystem ? Buffer.byteLength(JSON.stringify(effectiveSystem), "utf8") : 0;
+  const attachEst = estimateAttachmentBytes(args.file_paths, existingSession?.attached_files);
+  const fileCount = attachEst.fileCount;
+  const attachBytes = attachEst.bytes;
+  const wrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
+  const totalBytes = promptBytes + systemBytes + historyBytes + attachBytes + wrapperBytes;
+  const estRequestBytes = totalBytes + 300;
 
   // Enforce gateway maxRequestBytes (e.g. 8 KB on eide.pro *-free) in BOTH sync and async modes
   const config = loadConfigSafe();
-  if (config?.models) {
-    const modelKey = args.model || config.defaultModel || Object.keys(config.models)[0];
-    const entry = config.models[modelKey];
-    if (entry?.maxRequestBytes && estRequestBytes > entry.maxRequestBytes) {
-      const hint = modelKey.endsWith("-free")
-        ? `Use start_external_task with "${modelKey.slice(0, -5)}" (hexide.fun) or trim/slice file_paths.`
-        : "Use a gateway without this byte limit (e.g. gpt-6.2-sol / gpt-6.2-astra) or trim/slice file_paths.";
-      process.stdout.write(
-        JSON.stringify({
-          decision: "deny",
-          reason: `Payload (~${estRequestBytes} B) exceeds "${modelKey}" gateway limit (${entry.maxRequestBytes} B). ${hint}`,
-        })
-      );
-      return;
-    }
+  const modelKey = config?.models
+    ? args.model || existingSession?.model || config.defaultModel || Object.keys(config.models)[0]
+    : "";
+  const entry = modelKey ? config?.models?.[modelKey] : null;
+  if (entry?.maxRequestBytes && estRequestBytes > entry.maxRequestBytes) {
+    const paidBase = modelKey.endsWith("-free") ? modelKey.slice(0, -5) : "";
+    const hint =
+      paidBase === "gpt-6.2-astra" && config.models["gpt-6.2-sol"]
+        ? `Use start_external_task with "gpt-6.2-sol" (4x cheaper) or "gpt-6.2-astra" (hexide.fun), or trim/slice file_paths.`
+        : paidBase
+          ? `Use start_external_task with "${paidBase}" (hexide.fun) or trim/slice file_paths.`
+          : "Use a gateway without this byte limit (e.g. gpt-6.2-sol / gpt-6.2-astra) or trim/slice file_paths.";
+    process.stdout.write(
+      JSON.stringify({
+        decision: "deny",
+        reason: `Payload (~${estRequestBytes} B) exceeds "${modelKey}" gateway limit (${entry.maxRequestBytes} B). ${hint}`,
+      })
+    );
+    return;
   }
 
   if (mode === "sync") {
@@ -191,17 +424,26 @@ async function main() {
     }
   }
 
-  const effectiveEffort = overwrite.reasoning_effort ?? effort;
+  const defaultEffortRaw = entry?.defaultReasoningEffort || config?.defaultReasoningEffort || "";
+  const defaultEffort = typeof defaultEffortRaw === "string" ? defaultEffortRaw.trim().toLowerCase() : "";
+  const effectiveEffort = overwrite.reasoning_effort || effort || defaultEffort;
   const parsedMaxTokens = parseNumericToken(args.max_tokens);
   if (parsedMaxTokens !== null) {
     if (effectiveEffort !== "low") {
-      const minTokens = effectiveEffort === "xhigh" ? 32768 : 16384;
+      const minTokens =
+        effectiveEffort === "xhigh" ? 65536 : effectiveEffort === "high" ? 32768 : 16384;
       if (parsedMaxTokens.num <= 0 || parsedMaxTokens.num < minTokens) {
         overwrite.max_tokens = minTokens;
       } else if (parsedMaxTokens.wasString) {
         overwrite.max_tokens = parsedMaxTokens.num;
       }
-    } else if (parsedMaxTokens.wasString && parsedMaxTokens.num > 0) {
+    } else if (parsedMaxTokens.num <= 0) {
+      const fallbackMax =
+        (typeof entry?.defaultMaxTokens === "number" && entry.defaultMaxTokens > 0 && Math.trunc(entry.defaultMaxTokens)) ||
+        (typeof config?.defaultMaxTokens === "number" && config.defaultMaxTokens > 0 && Math.trunc(config.defaultMaxTokens)) ||
+        16384;
+      overwrite.max_tokens = fallbackMax;
+    } else if (parsedMaxTokens.wasString) {
       overwrite.max_tokens = parsedMaxTokens.num;
     }
   }

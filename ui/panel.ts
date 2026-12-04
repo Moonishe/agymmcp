@@ -5,7 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 type Effort = "low" | "medium" | "high" | "xhigh";
-type TabId = "models" | "monitoring";
+type TabId = "models" | "monitoring" | "chats";
 
 interface ModelConfig {
   baseUrl: string;
@@ -15,7 +15,7 @@ interface ModelConfig {
   contextWindow?: number | null;
   defaultMaxTokens?: number | null;
   defaultReasoningEffort?: Effort | "";
-  fallbackModel?: string;
+  fallbackModel?: string | string[];
   description?: string;
   maxRequestBytes?: number | null;
   maxPromptTokens?: number | null;
@@ -108,6 +108,34 @@ interface JobsData {
   jobs: JobItem[];
 }
 
+interface SessionSummary {
+  session_id: string;
+  model: string;
+  system: string | null;
+  messageCount: number;
+  attachedFilesCount: number;
+  attached_files: string[];
+  cachedTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface SessionMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+interface SessionDetail {
+  session_id: string;
+  model: string;
+  system: string | null;
+  messages: SessionMessage[];
+  attached_files: string[];
+  cachedTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 const app = new App({ name: "External Models", version: "2.0.0" }, {});
 
 let state: GatewaysConfig = {
@@ -119,7 +147,12 @@ let state: GatewaysConfig = {
 let activeTab: TabId = "models";
 let selectedAlias: string | null = null;
 let formInitialized = false;
+let defaultsOpen = false;
+let limitsOpen = true;
+let routingOpen = false;
+let confirmDeleteAlias: string | null = null;
 let testStatus: Record<string, { ok?: boolean; text: string; busy?: boolean }> = {};
+let editorFeedback: { alias: string | null; type: "ok" | "err"; text: string } | null = null;
 let banner: { type: "ok" | "err"; text: string } | null = null;
 let usage: UsageData | null = null;
 let usageError: string | null = null;
@@ -129,6 +162,16 @@ let healthBusy = false;
 let healthError: string | null = null;
 let jobsData: JobsData | null = null;
 let jobsError: string | null = null;
+let sessionsList: SessionSummary[] = [];
+let sessionsError: string | null = null;
+let selectedSessionId: string | null = null;
+let selectedSessionDetail: SessionDetail | null = null;
+let chatConfirmDeleteId: string | null = null;
+let chatSending = false;
+let chatFeedback: { type: "ok" | "err"; text: string } | null = null;
+let chatDraftEffort: Effort | "" = "";
+let chatReplyDraft = "";
+let chatNewDraft: { id: string; model: string; system: string; prompt: string } | null = null;
 
 function esc(s: unknown): string {
   return String(s ?? "")
@@ -149,7 +192,10 @@ function fmtCtx(n?: number | null): string {
 function fmtBytes(n?: number | null): string {
   if (!n || n <= 0) return "";
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n >= 1024) {
+    const kb = n / 1024;
+    return `${(n % 1024 === 0 ? kb.toFixed(0) : kb.toFixed(1)).replace(/\.0$/, "")} KB`;
+  }
   return `${n} B`;
 }
 
@@ -180,75 +226,92 @@ function fmtTime(ts: string | null): string {
   return sameDay ? hm : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${hm}`;
 }
 
-function fmtPriceBadge(text?: string): string {
-  if (!text) return "price n/a";
-  if (text === "0/0/0") return "Free";
-  return `$ ${text}`;
-}
-
 function mountShell() {
   const root = document.getElementById("app")!;
   root.innerHTML = `
     <div class="wrap">
-      <header class="top">
-        <div>
-          <h1>External Models &amp; Gateways</h1>
-          <p class="sub">Manage OpenAI-compatible providers, limits, health checks, jobs &amp; spend</p>
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1>External Models</h1>
+          <nav class="tabs" role="tablist" aria-label="External Models views">
+            <button id="tab-btn-models" class="tab" role="tab" aria-selected="true" aria-controls="tab-models" tabindex="0" data-tab="models">Models</button>
+            <button id="tab-btn-monitoring" class="tab" role="tab" aria-selected="false" aria-controls="tab-monitoring" tabindex="-1" data-tab="monitoring">Monitoring</button>
+            <button id="tab-btn-chats" class="tab" role="tab" aria-selected="false" aria-controls="tab-chats" tabindex="-1" data-tab="chats">Chats</button>
+          </nav>
         </div>
-        <div class="top-right">
-          <span id="header-pill" class="pill">Loading...</span>
-          <button id="btn-new" class="btn primary">+ Add Provider / Model</button>
-        </div>
+        <div id="header-pill" class="status-pill hidden" aria-live="polite"></div>
       </header>
 
-      <nav class="tabs" role="tablist">
-        <button id="tab-btn-models" class="tab active" role="tab" data-tab="models">Models &amp; Gateways</button>
-        <button id="tab-btn-monitoring" class="tab" role="tab" data-tab="monitoring">Monitoring</button>
-      </nav>
+      <div id="banner-slot" role="status" aria-live="polite"></div>
 
-      <div id="banner-slot"></div>
-
-      <div id="tab-models" class="pane">
-        <section id="defaults-card" class="card defaults"></section>
+      <div id="tab-models" class="pane" role="tabpanel" aria-labelledby="tab-btn-models">
+        <div id="defaults-slot"></div>
         <div class="split">
-          <section id="models-list-card" class="card list-card"></section>
-          <section id="model-form-card" class="card form-card"></section>
+          <aside id="models-rail" class="rail" aria-label="Configured models"></aside>
+          <section id="model-editor" class="editor" aria-label="Model editor"></section>
         </div>
       </div>
 
-      <div id="tab-monitoring" class="pane hidden">
-        <section id="health-card" class="card"></section>
-        <section id="jobs-card" class="card"></section>
-        <section id="usage-card" class="card"></section>
+      <div id="tab-monitoring" class="pane hidden" role="tabpanel" aria-labelledby="tab-btn-monitoring">
+        <section id="health-section" class="mon-section"></section>
+        <section id="jobs-section" class="mon-section"></section>
+        <section id="usage-section" class="mon-section"></section>
+      </div>
+
+      <div id="tab-chats" class="pane hidden" role="tabpanel" aria-labelledby="tab-btn-chats">
+        <div class="split">
+          <aside id="chats-rail" class="rail" aria-label="Chat sessions"></aside>
+          <section id="chat-viewer" class="editor" aria-label="Chat session viewer"></section>
+        </div>
       </div>
     </div>
   `;
 
-  document.getElementById("btn-new")?.addEventListener("click", () => {
-    selectedAlias = null;
-    activeTab = "models";
+  const tabButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  const activateTab = (tab: TabId, focusBtn = false) => {
+    activeTab = tab;
     renderTabs();
-    renderModelsList();
-    renderModelForm();
-  });
+    if (focusBtn) {
+      document.getElementById(`tab-btn-${tab}`)?.focus();
+    }
+    if (activeTab === "monitoring") {
+      void refreshJobs();
+      void refreshUsage();
+    } else if (activeTab === "chats") {
+      void refreshSessions(true);
+    }
+  };
 
-  root.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+  tabButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
-      activeTab = (btn.dataset.tab as TabId) || "models";
-      renderTabs();
-      if (activeTab === "monitoring") {
-        void refreshJobs();
-        void refreshUsage();
+      activateTab((btn.dataset.tab as TabId) || "models");
+    });
+    btn.addEventListener("keydown", (ev) => {
+      let nextIdx = -1;
+      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabButtons.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabButtons.length - 1;
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const nextTab = (tabButtons[nextIdx].dataset.tab as TabId) || "models";
+        activateTab(nextTab, true);
       }
     });
   });
 }
 
 function renderTabs() {
-  document.getElementById("tab-btn-models")?.classList.toggle("active", activeTab === "models");
-  document.getElementById("tab-btn-monitoring")?.classList.toggle("active", activeTab === "monitoring");
-  document.getElementById("tab-models")?.classList.toggle("hidden", activeTab !== "models");
-  document.getElementById("tab-monitoring")?.classList.toggle("hidden", activeTab !== "monitoring");
+  const tabs: TabId[] = ["models", "monitoring", "chats"];
+  for (const t of tabs) {
+    const selected = activeTab === t;
+    const btn = document.getElementById(`tab-btn-${t}`);
+    if (btn) {
+      btn.setAttribute("aria-selected", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+    }
+    document.getElementById(`tab-${t}`)?.classList.toggle("hidden", !selected);
+  }
 }
 
 function renderBanner() {
@@ -260,18 +323,29 @@ function renderBanner() {
 function renderHeaderPill() {
   const el = document.getElementById("header-pill");
   if (!el) return;
-  const parts: string[] = [];
-  if (usage?.summary) {
-    parts.push(`Today: ${fmtUsd(usage.summary.today.costUsd)}`);
-  }
   const activeJobs = jobsData?.activeCount ?? 0;
+  if (activeJobs <= 0 && !healthReport) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  const parts: string[] = [];
+  let dotCls = "ok";
   if (activeJobs > 0) {
     parts.push(`${activeJobs} running`);
+    dotCls = "busy";
   }
   if (healthReport) {
-    parts.push(`Health: ${healthReport.summary.ok}/${healthReport.summary.total}`);
+    const { ok, total, failed, noKey } = healthReport.summary;
+    parts.push(`${ok}/${total} OK`);
+    if (activeJobs === 0) {
+      dotCls = failed === 0 && noKey === 0 ? "ok" : ok > 0 ? "warn" : "err";
+    }
   }
-  el.textContent = parts.length ? parts.join(" · ") : `${Object.keys(state.models).length} models`;
+
+  el.classList.remove("hidden");
+  el.innerHTML = `<span class="dot ${dotCls}" aria-hidden="true"></span><span>${esc(parts.join(" · "))}</span>`;
 }
 
 function showBanner(type: "ok" | "err", text: string) {
@@ -286,109 +360,223 @@ function showBanner(type: "ok" | "err", text: string) {
 }
 
 function renderDefaults() {
-  const el = document.getElementById("defaults-card");
-  if (!el) return;
+  const slot = document.getElementById("defaults-slot");
+  if (!slot) return;
+
+  const existing = document.getElementById("defaults-disclosure") as HTMLDetailsElement | null;
+  if (existing) {
+    defaultsOpen = existing.open;
+  }
+
   const aliases = Object.keys(state.models);
-  el.innerHTML = `
-    <div class="card-title">Global Defaults</div>
-    <div class="grid-3">
-      <label>
-        <span>Default Model</span>
-        <select id="g-default-model">
-          ${aliases.map((a) => `<option value="${esc(a)}" ${a === state.defaultModel ? "selected" : ""}>${esc(a)}</option>`).join("")}
-        </select>
-      </label>
-      <label>
-        <span>Default Max Tokens</span>
-        <input id="g-default-max" type="number" min="256" step="1024" value="${esc(state.defaultMaxTokens)}" />
-      </label>
-      <label>
-        <span>Default Reasoning</span>
-        <select id="g-default-effort">
-          ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${e === state.defaultReasoningEffort ? "selected" : ""}>${e}</option>`).join("")}
-        </select>
-      </label>
-    </div>
-    <div class="row-end">
-      <button id="btn-save-defaults" class="btn">Save Defaults</button>
-    </div>
+  const defModelLabel = state.defaultModel || aliases[0] || "none";
+  const maxTokensLabel = Number(state.defaultMaxTokens || 0).toLocaleString();
+
+  slot.innerHTML = `
+    <details id="defaults-disclosure" class="defaults-bar" ${defaultsOpen ? "open" : ""}>
+      <summary>
+        <span class="defaults-summary-left">
+          <span class="chevron" aria-hidden="true"></span>
+          <span class="defaults-summary-text">Defaults · <strong>${esc(defModelLabel)}</strong> · ${esc(maxTokensLabel)} output · ${esc(state.defaultReasoningEffort)} reasoning</span>
+        </span>
+        <span class="defaults-summary-hint">${defaultsOpen ? "Hide" : "Edit"}</span>
+      </summary>
+      <div class="defaults-body">
+        <div class="grid-3">
+          <label>
+            <span>Default Model</span>
+            <select id="g-default-model">
+              ${aliases.map((a) => `<option value="${esc(a)}" ${a === state.defaultModel ? "selected" : ""}>${esc(a)}</option>`).join("")}
+            </select>
+          </label>
+          <label>
+            <span>Max Output Tokens</span>
+            <input id="g-default-max" type="number" min="256" step="1" value="${esc(state.defaultMaxTokens)}" />
+          </label>
+          <label>
+            <span>Reasoning Effort</span>
+            <select id="g-default-effort">
+              ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${e === state.defaultReasoningEffort ? "selected" : ""}>${e}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div class="row-end">
+          <button id="btn-save-defaults" type="button" class="btn">Save Defaults</button>
+        </div>
+      </div>
+    </details>
   `;
+
+  const disclosure = document.getElementById("defaults-disclosure") as HTMLDetailsElement | null;
+  disclosure?.addEventListener("toggle", () => {
+    defaultsOpen = disclosure.open;
+    const hint = disclosure.querySelector(".defaults-summary-hint");
+    if (hint) hint.textContent = defaultsOpen ? "Hide" : "Edit";
+  });
+
   document.getElementById("btn-save-defaults")?.addEventListener("click", () => {
     void saveDefaults();
   });
 }
 
 function renderModelsList() {
-  const el = document.getElementById("models-list-card");
+  const el = document.getElementById("models-rail");
   if (!el) return;
   const aliases = Object.keys(state.models);
   el.innerHTML = `
-    <div class="item-head">
-      <div class="card-title">Configured Models (${aliases.length})</div>
-      <button id="btn-list-check-all" class="btn sm" ${healthBusy ? "disabled" : ""}>${healthBusy ? "Checking..." : "Health Check All"}</button>
+    <div class="rail-head">
+      <h2 class="sec-title">Models <span class="count-num">(${aliases.length})</span></h2>
+      <div class="rail-actions">
+        <button id="btn-new" type="button" class="btn sm">+ Add</button>
+        <button id="btn-list-check-all" type="button" class="btn sm" ${healthBusy ? "disabled" : ""}>${healthBusy ? "Checking..." : "Check all"}</button>
+      </div>
     </div>
-    <div class="list">
-      ${aliases.map((a) => {
-        const m = state.models[a];
-        const active = a === selectedAlias;
-        const isDef = a === state.defaultModel;
-        const effort = m.defaultReasoningEffort || state.defaultReasoningEffort;
-        const st = testStatus[a];
-        const priceText = state._pricing?.[a]?.text;
-        return `
-          <div class="item ${active ? "active" : ""}" data-select="${esc(a)}">
-            <div class="item-head">
-              <strong>${esc(a)}</strong>
-              <div class="badges">
-                ${isDef ? `<span class="badge accent">default</span>` : ""}
-                <span class="badge">${esc(fmtCtx(m.contextWindow))}</span>
-                <span class="badge">${esc(effort)}</span>
-                ${m.maxRequestBytes ? `<span class="badge warn" title="Max HTTP request body bytes">&le;${esc(fmtBytes(m.maxRequestBytes))}</span>` : ""}
-                <span class="badge ${priceText === "0/0/0" ? "ok" : ""}" title="USD per 1M tokens: input/cached/output">${esc(fmtPriceBadge(priceText))}</span>
-              </div>
-            </div>
-            <div class="item-url">${esc(m.baseUrl)}</div>
-            <div class="item-actions">
-              <button class="btn sm" data-test="${esc(a)}" ${st?.busy ? "disabled" : ""}>${st?.busy ? "Testing..." : "Test"}</button>
-              <button class="btn sm danger" data-del="${esc(a)}">Delete</button>
-            </div>
-            ${st ? `<div class="test-res ${st.ok ? "ok" : st.ok === false ? "err" : ""}">${esc(st.text)}</div>` : ""}
-          </div>
-        `;
-      }).join("")}
+    <div class="model-list">
+      ${
+        aliases.length
+          ? aliases
+              .map((a) => {
+                const m = state.models[a];
+                const active = a === selectedAlias;
+                const isDef = a === state.defaultModel;
+                const st = testStatus[a];
+                const priceText = state._pricing?.[a]?.text;
+                const dotCls = st?.busy ? "busy" : st?.ok === true ? "ok" : st?.ok === false ? "err" : "";
+                return `
+                  <button type="button" class="model-row ${active ? "selected" : ""}" data-select="${esc(a)}" aria-current="${active ? "true" : "false"}">
+                    <span class="model-row-top">
+                      <span class="model-name">${esc(a)}</span>
+                      <span class="model-meta">
+                        ${isDef ? `<span class="tag tag-default">Default</span>` : ""}
+                        ${m.maxRequestBytes ? `<span class="tag tag-warn" title="Max HTTP request body bytes">&le;${esc(fmtBytes(m.maxRequestBytes))}</span>` : ""}
+                        ${priceText === "0/0/0" ? `<span class="tag tag-ok">Free</span>` : ""}
+                        ${dotCls ? `<span class="dot ${dotCls}" title="${esc(st.text)}" aria-label="${esc(st.text)}"></span>` : ""}
+                      </span>
+                    </span>
+                    <span class="model-url">${esc(m.baseUrl)}</span>
+                  </button>
+                `;
+              })
+              .join("")
+          : `<div class="empty-state">No models configured yet.</div>`
+      }
     </div>
   `;
+
+  document.getElementById("btn-new")?.addEventListener("click", () => {
+    selectedAlias = null;
+    confirmDeleteAlias = null;
+    editorFeedback = null;
+    renderModelsList();
+    renderModelForm();
+  });
 
   document.getElementById("btn-list-check-all")?.addEventListener("click", () => {
     void runHealthCheckAll();
   });
-  el.querySelectorAll<HTMLElement>("[data-select]").forEach((row) => {
-    row.addEventListener("click", (ev) => {
-      if ((ev.target as HTMLElement).closest("button")) return;
-      selectedAlias = row.dataset.select || null;
+
+  el.querySelectorAll<HTMLButtonElement>("[data-select]").forEach((row) => {
+    row.addEventListener("click", () => {
+      const next = row.dataset.select || null;
+      if (next === selectedAlias) return;
+      selectedAlias = next;
+      confirmDeleteAlias = null;
+      editorFeedback = null;
       renderModelsList();
       renderModelForm();
     });
   });
-  el.querySelectorAll<HTMLButtonElement>("[data-test]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const a = btn.dataset.test;
-      if (a) void testModel(a);
-    });
+}
+
+function getEditorStatusContent(): { cls: string; text: string } {
+  const st = selectedAlias ? testStatus[selectedAlias] : undefined;
+  if (st?.busy) {
+    return { cls: "", text: st.text };
+  }
+  if (editorFeedback && editorFeedback.alias === selectedAlias) {
+    return {
+      cls: editorFeedback.type,
+      text: editorFeedback.text,
+    };
+  }
+  if (st) {
+    return {
+      cls: st.ok === true ? "ok" : st.ok === false ? "err" : "",
+      text: st.text,
+    };
+  }
+  return { cls: "", text: "" };
+}
+
+function updateEditorInlineStatus() {
+  const statusEl = document.getElementById("editor-status");
+  if (statusEl) {
+    const { cls, text } = getEditorStatusContent();
+    statusEl.className = `editor-status${cls ? ` ${cls}` : ""}`;
+    statusEl.textContent = text;
+  }
+  const testBtn = document.getElementById("btn-editor-test") as HTMLButtonElement | null;
+  if (testBtn && selectedAlias) {
+    const busy = Boolean(testStatus[selectedAlias]?.busy);
+    testBtn.disabled = busy;
+    testBtn.textContent = busy ? "Testing..." : "Test";
+  }
+}
+
+function renderEditorHeaderActions() {
+  const actionsEl = document.getElementById("editor-actions");
+  if (!actionsEl) return;
+  if (!selectedAlias || !state.models[selectedAlias]) {
+    actionsEl.innerHTML = "";
+    return;
+  }
+
+  const alias = selectedAlias;
+  const st = testStatus[alias];
+  const confirming = confirmDeleteAlias === alias;
+
+  actionsEl.innerHTML = `
+    <button id="btn-editor-test" type="button" class="btn sm" ${st?.busy ? "disabled" : ""}>${st?.busy ? "Testing..." : "Test"}</button>
+    ${
+      confirming
+        ? `<button id="btn-editor-delete-confirm" type="button" class="btn sm danger-confirm">Confirm delete?</button>
+           <button id="btn-editor-delete-cancel" type="button" class="btn sm ghost">Cancel</button>`
+        : `<button id="btn-editor-delete" type="button" class="btn sm danger">Delete</button>`
+    }
+  `;
+
+  document.getElementById("btn-editor-test")?.addEventListener("click", () => {
+    void testModel(alias);
   });
-  el.querySelectorAll<HTMLButtonElement>("[data-del]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const a = btn.dataset.del;
-      if (a) void deleteModel(a);
-    });
+
+  document.getElementById("btn-editor-delete")?.addEventListener("click", () => {
+    confirmDeleteAlias = alias;
+    renderEditorHeaderActions();
+  });
+
+  document.getElementById("btn-editor-delete-cancel")?.addEventListener("click", () => {
+    confirmDeleteAlias = null;
+    renderEditorHeaderActions();
+  });
+
+  document.getElementById("btn-editor-delete-confirm")?.addEventListener("click", () => {
+    confirmDeleteAlias = null;
+    void deleteModel(alias);
   });
 }
 
 function renderModelForm() {
-  const el = document.getElementById("model-form-card");
+  const el = document.getElementById("model-editor");
   if (!el) return;
+
+  const existingLimits = document.getElementById("sec-limits") as HTMLDetailsElement | null;
+  if (existingLimits) limitsOpen = existingLimits.open;
+  const existingRouting = document.getElementById("sec-routing") as HTMLDetailsElement | null;
+  if (existingRouting) routingOpen = existingRouting.open;
+
+  const isEditing = Boolean(selectedAlias && state.models[selectedAlias]);
   const current: ModelConfig & { alias: string } =
-    selectedAlias && state.models[selectedAlias]
+    isEditing && selectedAlias
       ? { alias: selectedAlias, ...state.models[selectedAlias] }
       : {
           alias: "",
@@ -404,91 +592,140 @@ function renderModelForm() {
           description: "",
         };
 
-  const pricingMeta = selectedAlias ? state._pricing?.[selectedAlias] : undefined;
+  const pricingMeta = isEditing && selectedAlias ? state._pricing?.[selectedAlias] : undefined;
   const pricingVal = pricingMeta?.source === "config" ? pricingMeta.text : "";
   const pricingPlaceholder =
     pricingMeta?.source === "description" && pricingMeta.text
-      ? `From description: ${pricingMeta.text} (leave blank to inherit)`
-      : "e.g. 2/0.10/10; >272K: 4/0.20/15  (or 'free')";
+      ? `Inherited: ${pricingMeta.text}`
+      : "e.g. 2/0.10/10; >272K: 4/0.20/15 or 'free'";
+  const fallbackVal = Array.isArray(current.fallbackModel)
+    ? current.fallbackModel.join(", ")
+    : current.fallbackModel ?? "";
+  const statusInfo = getEditorStatusContent();
 
   el.innerHTML = `
-    <div class="card-title">${selectedAlias ? `Edit: ${esc(selectedAlias)}` : "New Provider / Model"}</div>
+    <div class="editor-head">
+      <h2 class="sec-title">${isEditing && selectedAlias ? `Edit: <span class="mono-inline">${esc(selectedAlias)}</span>` : "New Model"}</h2>
+      <div id="editor-actions" class="editor-actions"></div>
+    </div>
+
     <form id="model-form">
-      <div class="grid-2">
-        <label>
-          <span>Alias (tool model name)</span>
-          <input id="f-alias" type="text" placeholder="e.g. gpt-6.2-sol" value="${esc(current.alias)}" required />
-        </label>
-        <label>
-          <span>Model ID (sent to API)</span>
-          <input id="f-model" type="text" placeholder="e.g. gpt-6.2-sol" value="${esc(current.model)}" />
-        </label>
-      </div>
-      <label>
-        <span>Base URL (OpenAI /v1)</span>
-        <input id="f-baseurl" type="url" placeholder="https://gateway.hexide.fun/v1" value="${esc(current.baseUrl)}" required />
-      </label>
-      <label>
-        <span>API Key</span>
-        <div class="key-row">
-          <input id="f-apikey" type="password" placeholder="sk-..." value="${esc(current.apiKey)}" />
-          <button type="button" id="btn-toggle-key" class="btn sm">Show</button>
+      <div class="form-section">
+        <div class="grid-2">
+          <label>
+            <span>Alias</span>
+            <input id="f-alias" class="mono" type="text" placeholder="e.g. gpt-6.2-sol" value="${esc(current.alias)}" required />
+          </label>
+          <label>
+            <span>Model ID</span>
+            <input id="f-model" class="mono" type="text" placeholder="e.g. gpt-6.2-sol" value="${esc(current.model)}" />
+          </label>
         </div>
-      </label>
-      <div class="grid-3">
+
         <label>
-          <span>Context Window</span>
-          <input id="f-ctx" type="number" min="1024" step="1024" placeholder="1000000" value="${esc(current.contextWindow ?? "")}" />
+          <span>Base URL</span>
+          <input id="f-baseurl" class="mono" type="url" placeholder="https://gateway.example.com/v1" value="${esc(current.baseUrl)}" required />
         </label>
+
         <label>
-          <span>Max Output Tokens</span>
-          <input id="f-max" type="number" min="256" step="1024" placeholder="${esc(state.defaultMaxTokens)}" value="${esc(current.defaultMaxTokens ?? "")}" />
-        </label>
-        <label>
-          <span>Reasoning Effort</span>
-          <select id="f-effort">
-            <option value="" ${!current.defaultReasoningEffort ? "selected" : ""}>inherit (${esc(state.defaultReasoningEffort)})</option>
-            ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${current.defaultReasoningEffort === e ? "selected" : ""}>${e}</option>`).join("")}
-          </select>
+          <span>API Key</span>
+          <div class="key-row">
+            <input id="f-apikey" class="mono" type="password" placeholder="sk-..." value="${esc(current.apiKey)}" />
+            <button type="button" id="btn-toggle-key" class="btn">Show</button>
+          </div>
         </label>
       </div>
-      <div class="grid-2">
-        <label>
-          <span>Max Request Bytes (optional)</span>
-          <input id="f-max-bytes" type="number" min="1024" step="1000" placeholder="e.g. 8000 for eide.pro" value="${esc(current.maxRequestBytes ?? "")}" />
-        </label>
-        <label>
-          <span>Max Prompt Tokens (optional)</span>
-          <input id="f-max-prompt" type="number" min="1024" step="10000" placeholder="default: 80% of context" value="${esc(current.maxPromptTokens ?? "")}" />
-        </label>
-      </div>
-      <div class="grid-2">
-        <label>
-          <span>Fallback Model (optional)</span>
-          <input id="f-fallback" type="text" placeholder="e.g. gpt-6.2-sol-free" value="${esc(current.fallbackModel ?? "")}" />
-        </label>
-        <label>
-          <span>Description / Notes</span>
-          <input id="f-desc" type="text" placeholder="1M context, $2/$10..." value="${esc(current.description ?? "")}" />
-        </label>
-      </div>
-      <label>
-        <span>Pricing (USD per 1M tokens: input/cached/output; optional long-context tiers)</span>
-        <input id="f-pricing" type="text" placeholder="${esc(pricingPlaceholder)}" value="${esc(pricingVal)}" />
-      </label>
-      <label class="check">
-        <input id="f-default" type="checkbox" ${selectedAlias === state.defaultModel ? "checked" : ""} />
-        <span>Set as default model</span>
-      </label>
-      <div class="row-end">
+
+      <details id="sec-limits" class="form-disclosure" ${limitsOpen ? "open" : ""}>
+        <summary><span class="chevron" aria-hidden="true"></span><span>Limits &amp; Reasoning</span></summary>
+        <div class="disclosure-body">
+          <div class="grid-3">
+            <label>
+              <span>Context Window</span>
+              <input id="f-ctx" type="number" min="1024" step="1" placeholder="1000000" value="${esc(current.contextWindow ?? "")}" />
+            </label>
+            <label>
+              <span>Max Output Tokens</span>
+              <input id="f-max" type="number" min="256" step="1" placeholder="${esc(state.defaultMaxTokens)}" value="${esc(current.defaultMaxTokens ?? "")}" />
+            </label>
+            <label>
+              <span>Reasoning Effort</span>
+              <select id="f-effort">
+                <option value="" ${!current.defaultReasoningEffort ? "selected" : ""}>inherit (${esc(state.defaultReasoningEffort)})</option>
+                ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${current.defaultReasoningEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label>
+              <span>Max Request Bytes</span>
+              <input id="f-max-bytes" type="number" min="1024" step="1" placeholder="e.g. 8000" value="${esc(current.maxRequestBytes ?? "")}" />
+            </label>
+            <label>
+              <span>Max Prompt Tokens</span>
+              <input id="f-max-prompt" type="number" min="1024" step="1" placeholder="default: 80% of context" value="${esc(current.maxPromptTokens ?? "")}" />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <details id="sec-routing" class="form-disclosure" ${routingOpen ? "open" : ""}>
+        <summary><span class="chevron" aria-hidden="true"></span><span>Routing &amp; Pricing</span></summary>
+        <div class="disclosure-body">
+          <div class="grid-2">
+            <label>
+              <span>Fallback Model(s)</span>
+              <input id="f-fallback" class="mono" type="text" placeholder="comma-separated aliases" value="${esc(fallbackVal)}" />
+            </label>
+            <label>
+              <span>Pricing (USD / 1M tokens)</span>
+              <input id="f-pricing" class="mono" type="text" placeholder="${esc(pricingPlaceholder)}" value="${esc(pricingVal)}" />
+            </label>
+          </div>
+          <label>
+            <span>Description / Notes</span>
+            <input id="f-desc" type="text" placeholder="Context limits, tier notes..." value="${esc(current.description ?? "")}" />
+          </label>
+          <label class="check">
+            <input id="f-default" type="checkbox" ${isEditing && selectedAlias === state.defaultModel ? "checked" : ""} />
+            <span>Set as default model</span>
+          </label>
+        </div>
+      </details>
+
+      <div class="form-footer">
+        <div id="editor-status" class="editor-status${statusInfo.cls ? ` ${statusInfo.cls}` : ""}" role="status" aria-live="polite">${esc(statusInfo.text)}</div>
         <button type="submit" class="btn primary">Save Model</button>
       </div>
     </form>
   `;
 
-  document.getElementById("model-form")?.addEventListener("submit", (e) => {
+  renderEditorHeaderActions();
+
+  document.getElementById("sec-limits")?.addEventListener("toggle", (ev) => {
+    limitsOpen = (ev.currentTarget as HTMLDetailsElement).open;
+  });
+
+  document.getElementById("sec-routing")?.addEventListener("toggle", (ev) => {
+    routingOpen = (ev.currentTarget as HTMLDetailsElement).open;
+  });
+
+  const modelForm = document.getElementById("model-form");
+  modelForm?.addEventListener(
+    "invalid",
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      const details = target?.closest("details") as HTMLDetailsElement | null;
+      if (details && !details.open) {
+        details.open = true;
+      }
+    },
+    true
+  );
+  modelForm?.addEventListener("submit", (e) => {
     void saveModelForm(e);
   });
+
   document.getElementById("btn-toggle-key")?.addEventListener("click", () => {
     const inp = document.getElementById("f-apikey") as HTMLInputElement;
     const btn = document.getElementById("btn-toggle-key") as HTMLButtonElement;
@@ -503,19 +740,19 @@ function renderModelForm() {
 }
 
 function renderHealth() {
-  const el = document.getElementById("health-card");
+  const el = document.getElementById("health-section");
   if (!el) return;
   const r = healthReport;
   const rows = (r?.results || [])
     .map((item) => {
-      const badgeCls = item.status === "ok" ? "ok" : item.status === "no_key" ? "warn" : "err";
-      const badgeText = item.status === "ok" ? "OK" : item.status === "no_key" ? "No Key" : "Error";
+      const tagCls = item.status === "ok" ? "tag-ok" : item.status === "no_key" ? "tag-warn" : "tag-err";
+      const tagText = item.status === "ok" ? "OK" : item.status === "no_key" ? "No Key" : "Error";
       const detail = item.status === "ok" ? item.reply || "OK" : item.error || "";
       return `
         <tr>
           <td><strong>${esc(item.alias)}</strong></td>
-          <td class="muted">${esc(item.baseUrl)}</td>
-          <td><span class="badge ${badgeCls}">${badgeText}</span></td>
+          <td class="mono-cell muted">${esc(item.baseUrl)}</td>
+          <td><span class="tag ${tagCls}">${tagText}</span></td>
           <td class="num">${item.latencyMs ? `${item.latencyMs} ms` : "—"}</td>
           <td class="wrap-cell">${esc(detail)}</td>
         </tr>`;
@@ -523,25 +760,29 @@ function renderHealth() {
     .join("");
 
   el.innerHTML = `
-    <div class="item-head">
+    <div class="mon-head">
       <div class="row-inline">
-        <div class="card-title">Model Health Check</div>
-        ${r
-          ? `<span class="badge ${r.summary.failed === 0 && r.summary.noKey === 0 ? "ok" : r.summary.ok > 0 ? "warn" : "err"}">${r.summary.ok}/${r.summary.total} OK</span>
-             <span class="muted">Last checked ${esc(fmtTime(r.checkedAt))}</span>`
-          : `<span class="muted">Ping all configured gateways concurrently</span>`}
+        <h2 class="sec-title">Health Check</h2>
+        ${
+          r
+            ? `<span class="tag ${r.summary.failed === 0 && r.summary.noKey === 0 ? "tag-ok" : r.summary.ok > 0 ? "tag-warn" : "tag-err"}">${r.summary.ok}/${r.summary.total} OK</span>
+               <span class="muted">Checked ${esc(fmtTime(r.checkedAt))}</span>`
+            : `<span class="muted">Ping all configured gateways concurrently</span>`
+        }
       </div>
-      <button id="btn-health-all" class="btn primary sm" ${healthBusy ? "disabled" : ""}>${healthBusy ? "Checking all..." : "Health Check All"}</button>
+      <button id="btn-health-all" type="button" class="btn sm" ${healthBusy ? "disabled" : ""}>${healthBusy ? "Checking..." : "Health Check All"}</button>
     </div>
     ${healthError ? `<div class="banner err">${esc(healthError)}</div>` : ""}
-    ${r
-      ? `<div class="table-wrap">
-           <table class="usage">
-             <thead><tr><th>Model</th><th>Endpoint</th><th>Status</th><th class="num">Latency</th><th>Details</th></tr></thead>
-             <tbody>${rows || `<tr><td colspan="5" class="muted">No models configured.</td></tr>`}</tbody>
-           </table>
-         </div>`
-      : ""}
+    ${
+      r
+        ? `<div class="table-wrap">
+             <table class="data">
+               <thead><tr><th>Model</th><th>Endpoint</th><th>Status</th><th class="num">Latency</th><th>Details</th></tr></thead>
+               <tbody>${rows || `<tr><td colspan="5" class="muted">No models configured.</td></tr>`}</tbody>
+             </table>
+           </div>`
+        : ""
+    }
   `;
 
   document.getElementById("btn-health-all")?.addEventListener("click", () => {
@@ -550,12 +791,12 @@ function renderHealth() {
 }
 
 function renderJobs() {
-  const el = document.getElementById("jobs-card");
+  const el = document.getElementById("jobs-section");
   if (!el) return;
   const list = jobsData?.jobs || [];
   const rows = list
     .map((j) => {
-      const cls = j.status === "done" ? "ok" : j.status === "running" ? "accent" : "err";
+      const cls = j.status === "done" ? "tag-ok" : j.status === "running" ? "tag-active" : "tag-err";
       const outInfo =
         j.status === "error"
           ? j.error || "Failed"
@@ -566,10 +807,10 @@ function renderJobs() {
               : "Inline";
       return `
         <tr>
-          <td><code>${esc(j.id)}</code></td>
+          <td class="mono-cell">${esc(j.id)}</td>
           <td>${esc(j.model)}</td>
-          <td><span class="badge ${cls}">${esc(j.status)}</span></td>
-          <td>${esc(fmtTime(j.startedAt))}</td>
+          <td><span class="tag ${cls}">${esc(j.status)}</span></td>
+          <td class="num">${esc(fmtTime(j.startedAt))}</td>
           <td class="num">${j.elapsedSec.toFixed(1)}s</td>
           <td class="num">${j.costUsd !== null ? esc(fmtUsd(j.costUsd)) : "—"}</td>
           <td class="wrap-cell muted">${esc(outInfo)}</td>
@@ -578,17 +819,17 @@ function renderJobs() {
     .join("");
 
   el.innerHTML = `
-    <div class="item-head">
+    <div class="mon-head">
       <div class="row-inline">
-        <div class="card-title">Background Jobs</div>
-        ${jobsData ? `<span class="badge ${jobsData.activeCount > 0 ? "accent" : ""}">${jobsData.activeCount} running · ${list.length} recent</span>` : ""}
+        <h2 class="sec-title">Background Jobs</h2>
+        ${jobsData ? `<span class="tag ${jobsData.activeCount > 0 ? "tag-active" : ""}">${jobsData.activeCount} running · ${list.length} recent</span>` : ""}
       </div>
-      <button id="btn-jobs-refresh" class="btn sm">Refresh</button>
+      <button id="btn-jobs-refresh" type="button" class="btn sm">Refresh</button>
     </div>
     ${jobsError ? `<div class="banner err">${esc(jobsError)}</div>` : ""}
     <div class="table-wrap">
-      <table class="usage">
-        <thead><tr><th>Job ID</th><th>Model</th><th>Status</th><th>Started</th><th class="num">Dur</th><th class="num">Cost</th><th>Output</th></tr></thead>
+      <table class="data">
+        <thead><tr><th>Job ID</th><th>Model</th><th>Status</th><th class="num">Started</th><th class="num">Dur</th><th class="num">Cost</th><th>Output</th></tr></thead>
         <tbody>${rows || `<tr><td colspan="7" class="muted">No background jobs recorded.</td></tr>`}</tbody>
       </table>
     </div>
@@ -599,22 +840,22 @@ function renderJobs() {
   });
 }
 
-function statCard(label: string, b?: UsageBucket): string {
+function kpiCard(label: string, b?: UsageBucket): string {
   if (!b) return "";
   const extra: string[] = [];
   if (b.unpriced) extra.push(`${b.unpriced} unpriced`);
   if (b.missingUsage) extra.push(`${b.missingUsage} no-usage`);
   const suffix = extra.length ? ` · ${extra.join(", ")}` : "";
   return `
-    <div class="stat">
-      <div class="stat-label">${esc(label)}</div>
-      <div class="stat-value">${esc(fmtUsd(b.costUsd))}</div>
-      <div class="stat-sub">${b.requests} req · ${esc(fmtTok(b.promptTokens))} in (${esc(fmtTok(b.cachedTokens))} cached) / ${esc(fmtTok(b.completionTokens))} out${esc(suffix)}</div>
+    <div class="kpi">
+      <div class="kpi-label">${esc(label)}</div>
+      <div class="kpi-value">${esc(fmtUsd(b.costUsd))}</div>
+      <div class="kpi-sub">${b.requests} req · ${esc(fmtTok(b.promptTokens))} in (${esc(fmtTok(b.cachedTokens))} cached) / ${esc(fmtTok(b.completionTokens))} out${esc(suffix)}</div>
     </div>`;
 }
 
 function renderUsage() {
-  const el = document.getElementById("usage-card");
+  const el = document.getElementById("usage-section");
   if (!el) return;
   const s = usage?.summary;
   const byModel = s ? Object.entries(s.byModelToday).sort((a, b) => b[1].costUsd - a[1].costUsd) : [];
@@ -628,9 +869,9 @@ function renderUsage() {
       const tier = r.tier ? ` <span class="muted">&gt;${esc(fmtCtx(r.tier))}</span>` : "";
       return `
         <tr>
-          <td>${esc(fmtTime(r.ts))}</td>
+          <td class="num">${esc(fmtTime(r.ts))}</td>
           <td title="${esc(r.upstreamModel || "")}">${esc(r.model || "?")}</td>
-          <td>${esc(r.source || "")}${r.jobId ? ` <span class="muted">${esc(r.jobId)}</span>` : ""}</td>
+          <td>${esc(r.source || "")}${r.jobId ? ` <span class="mono-cell muted">${esc(r.jobId)}</span>` : ""}</td>
           <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.promptTokens)) + cached}</td>
           <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.completionTokens)) + reasoning}</td>
           <td class="num">${esc(fmtUsd(r.costUsd ?? null))}${tier}</td>
@@ -638,38 +879,47 @@ function renderUsage() {
         </tr>`;
     })
     .join("");
+
   el.innerHTML = `
-    <div class="item-head">
-      <div class="card-title">Spend &amp; Token Usage</div>
+    <div class="mon-head">
+      <h2 class="sec-title">Spend &amp; Token Usage</h2>
       <div class="row-inline">
-        <label class="check" style="font-size:11px">
+        <label class="check">
           <input id="chk-hide-tests" type="checkbox" ${hideTestsInUsage ? "checked" : ""} />
           <span>Hide tests/healthchecks</span>
         </label>
-        <button id="btn-usage-refresh" class="btn sm">Refresh</button>
+        <button id="btn-usage-refresh" type="button" class="btn sm">Refresh</button>
       </div>
     </div>
     ${usageError ? `<div class="banner err">${esc(usageError)}</div>` : ""}
-    ${s
-      ? `<div class="stats">
-          ${statCard("Session", s.session)}
-          ${statCard("Today", s.today)}
-          ${statCard("Last 7 days", s.last7d)}
-          ${statCard("All time", s.all)}
-        </div>
-        ${byModel.length
-          ? `<div class="badges">${byModel
-              .map(([m, b]) => `<span class="badge">${esc(m)}: ${esc(fmtUsd(b.costUsd))} · ${b.requests} req</span>`)
-              .join("")}</div>`
-          : ""}
-        <div class="table-wrap">
-          <table class="usage">
-            <thead><tr><th>Time</th><th>Model</th><th>Source</th><th class="num">In</th><th class="num">Out</th><th class="num">Cost</th><th class="num">Dur</th></tr></thead>
-            <tbody>${rows || `<tr><td colspan="7" class="muted">No requests recorded yet.</td></tr>`}</tbody>
-          </table>
-        </div>`
-      : `<div class="muted">Loading usage...</div>`}
+    ${
+      s
+        ? `<div class="kpi-grid">
+             ${kpiCard("Session", s.session)}
+             ${kpiCard("Today", s.today)}
+             ${kpiCard("Last 7d", s.last7d)}
+             ${kpiCard("All time", s.all)}
+           </div>
+           ${
+             byModel.length
+               ? `<div class="model-breakdown">${byModel
+                   .map(
+                     ([m, b]) =>
+                       `<span class="model-chip"><strong>${esc(m)}</strong><span>${esc(fmtUsd(b.costUsd))} · ${b.requests} req</span></span>`
+                   )
+                   .join("")}</div>`
+               : ""
+           }
+           <div class="table-wrap">
+             <table class="data">
+               <thead><tr><th class="num">Time</th><th>Model</th><th>Source</th><th class="num">In</th><th class="num">Out</th><th class="num">Cost</th><th class="num">Dur</th></tr></thead>
+               <tbody>${rows || `<tr><td colspan="7" class="muted">No requests recorded yet.</td></tr>`}</tbody>
+             </table>
+           </div>`
+        : `<div class="muted">Loading usage...</div>`
+    }
   `;
+
   document.getElementById("btn-usage-refresh")?.addEventListener("click", () => {
     void refreshUsage();
   });
@@ -677,6 +927,423 @@ function renderUsage() {
     hideTestsInUsage = (ev.target as HTMLInputElement).checked;
     renderUsage();
   });
+}
+
+function renderChatsRail() {
+  const el = document.getElementById("chats-rail");
+  if (!el) return;
+  el.innerHTML = `
+    <div class="rail-head">
+      <h2 class="sec-title">Chats <span class="count-num">(${sessionsList.length})</span></h2>
+      <div class="rail-actions">
+        <button id="btn-chat-new" type="button" class="btn sm">+ New</button>
+        <button id="btn-chat-refresh" type="button" class="btn sm">Refresh</button>
+      </div>
+    </div>
+    ${sessionsError ? `<div class="banner err">${esc(sessionsError)}</div>` : ""}
+    <div class="model-list">
+      ${
+        sessionsList.length
+          ? sessionsList
+              .map((s) => {
+                const active = s.session_id === selectedSessionId;
+                return `
+                  <button type="button" class="model-row ${active ? "selected" : ""}" data-chat-select="${esc(s.session_id)}" aria-current="${active ? "true" : "false"}">
+                    <span class="model-row-top">
+                      <span class="model-name mono-inline">${esc(s.session_id)}</span>
+                      <span class="model-meta">
+                        ${s.cachedTokens > 0 ? `<span class="tag tag-ok" title="Prefix-cached tokens">${esc(fmtTok(s.cachedTokens))} cached</span>` : ""}
+                        <span class="tag">${s.messageCount} msgs</span>
+                      </span>
+                    </span>
+                    <span class="model-url">${esc(s.model || "default")} · ${esc(fmtTime(s.updatedAt))}</span>
+                  </button>
+                `;
+              })
+              .join("")
+          : `<div class="empty-state">No active chat sessions yet. Start one with + New or pass session_id to MCP tools.</div>`
+      }
+    </div>
+  `;
+
+  document.getElementById("btn-chat-new")?.addEventListener("click", () => {
+    selectedSessionId = null;
+    selectedSessionDetail = null;
+    chatConfirmDeleteId = null;
+    chatFeedback = null;
+    chatNewDraft = null;
+    renderChatsRail();
+    renderChatViewer();
+  });
+
+  document.getElementById("btn-chat-refresh")?.addEventListener("click", () => {
+    void refreshSessions(true);
+  });
+
+  el.querySelectorAll<HTMLButtonElement>("[data-chat-select]").forEach((row) => {
+    row.addEventListener("click", () => {
+      const sid = row.dataset.chatSelect || null;
+      if (!sid) return;
+      selectedSessionId = sid;
+      chatConfirmDeleteId = null;
+      chatFeedback = null;
+      renderChatsRail();
+      void loadSessionHistory(sid);
+    });
+  });
+}
+
+function renderChatViewer() {
+  const el = document.getElementById("chat-viewer");
+  if (!el) return;
+
+  const aliases = Object.keys(state.models);
+  const defModel = state.defaultModel || aliases[0] || "";
+
+  if (!selectedSessionId) {
+    if (!chatNewDraft) {
+      chatNewDraft = {
+        id: `chat-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.random().toString(36).slice(2, 6)}`,
+        model: defModel,
+        system: "",
+        prompt: "",
+      };
+    }
+    const draft = chatNewDraft;
+    const selectedNewModel = aliases.includes(draft.model) ? draft.model : defModel;
+    el.innerHTML = `
+      <div class="editor-head">
+        <h2 class="sec-title">New Chat Session</h2>
+      </div>
+      <form id="new-chat-form" class="chat-composer">
+        <div class="grid-2">
+          <label>
+            <span>Session ID</span>
+            <input id="c-new-id" class="mono" type="text" placeholder="e.g. review-auth" value="${esc(draft.id)}" ${chatSending ? "disabled" : ""} required />
+          </label>
+          <label>
+            <span>Model</span>
+            <select id="c-new-model" ${chatSending ? "disabled" : ""}>
+              ${aliases.map((a) => `<option value="${esc(a)}" ${a === selectedNewModel ? "selected" : ""}>${esc(a)}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <label>
+          <span>Fixed System Prompt (optional — locked across turns for prefix-cache)</span>
+          <textarea id="c-new-system" rows="2" placeholder="e.g. You are a concise senior engineer reviewing code." ${chatSending ? "disabled" : ""}>${esc(draft.system)}</textarea>
+        </label>
+        <label>
+          <span>Message</span>
+          <textarea id="c-new-prompt" rows="4" placeholder="Enter your first message..." ${chatSending ? "disabled" : ""} required>${esc(draft.prompt)}</textarea>
+        </label>
+        <div class="chat-composer-bar">
+          <div class="row-inline">
+            <select id="c-new-effort" aria-label="Reasoning effort" ${chatSending ? "disabled" : ""}>
+              <option value="" ${!chatDraftEffort ? "selected" : ""}>effort: default</option>
+              ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+            </select>
+            ${chatFeedback ? `<span class="editor-status ${chatFeedback.type}">${esc(chatFeedback.text)}</span>` : ""}
+          </div>
+          <button id="btn-chat-start" type="submit" class="btn primary" ${chatSending ? "disabled" : ""}>${chatSending ? "Sending..." : "Start Session & Send"}</button>
+        </div>
+      </form>
+    `;
+
+    document.getElementById("new-chat-form")?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const sid = (document.getElementById("c-new-id") as HTMLInputElement)?.value.trim() || "";
+      const model = (document.getElementById("c-new-model") as HTMLSelectElement)?.value || defModel;
+      const system = (document.getElementById("c-new-system") as HTMLTextAreaElement)?.value.trim() || "";
+      const prompt = (document.getElementById("c-new-prompt") as HTMLTextAreaElement)?.value.trim() || "";
+      const effort = ((document.getElementById("c-new-effort") as HTMLSelectElement)?.value || "") as Effort | "";
+      chatDraftEffort = effort;
+      chatNewDraft = { id: sid, model, system, prompt };
+      if (!sid || !prompt) return;
+      void sendChatMessage({ session_id: sid, prompt, model, system: system || undefined, reasoning_effort: effort || undefined });
+    });
+    return;
+  }
+
+  const summary = sessionsList.find((s) => s.session_id === selectedSessionId) || null;
+  const detail = selectedSessionDetail?.session_id === selectedSessionId ? selectedSessionDetail : null;
+  const modelName = detail?.model || summary?.model || defModel;
+  const msgCount = detail ? detail.messages.length : summary?.messageCount ?? 0;
+  const cachedTokens = detail ? detail.cachedTokens : summary?.cachedTokens ?? 0;
+  const updatedAt = detail?.updatedAt || summary?.updatedAt || null;
+  const attachedFiles = detail?.attached_files || summary?.attached_files || [];
+  const fixedSystem = detail?.system ?? summary?.system ?? null;
+  const confirmingDelete = chatConfirmDeleteId === selectedSessionId;
+
+  el.innerHTML = `
+    <div class="editor-head">
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
+        <h2 class="sec-title"><span class="mono-inline">${esc(selectedSessionId)}</span></h2>
+        <div class="chat-meta-bar">
+          <span class="tag tag-default">${esc(modelName || "default")}</span>
+          <span class="tag">${msgCount} msgs</span>
+          <span class="tag ${cachedTokens > 0 ? "tag-ok" : ""}">${esc(fmtTok(cachedTokens))} cached tok</span>
+          ${attachedFiles.length ? `<span class="tag">${attachedFiles.length} file${attachedFiles.length === 1 ? "" : "s"} cached</span>` : ""}
+          <span>Updated ${esc(fmtTime(updatedAt))}</span>
+        </div>
+      </div>
+      <div class="editor-actions">
+        <button id="btn-chat-reload" type="button" class="btn sm" ${chatSending ? "disabled" : ""}>Refresh</button>
+        <button id="btn-chat-clear" type="button" class="btn sm" ${chatSending ? "disabled" : ""}>Clear</button>
+        ${
+          confirmingDelete
+            ? `<button id="btn-chat-del-confirm" type="button" class="btn sm danger-confirm" ${chatSending ? "disabled" : ""}>Confirm delete?</button>
+               <button id="btn-chat-del-cancel" type="button" class="btn sm ghost">Cancel</button>`
+            : `<button id="btn-chat-del" type="button" class="btn sm danger" ${chatSending ? "disabled" : ""}>Delete</button>`
+        }
+      </div>
+    </div>
+
+    ${
+      fixedSystem || attachedFiles.length
+        ? `<details class="chat-prefix-details">
+             <summary><span class="chevron" aria-hidden="true"></span><span>Cached Prefix Context${fixedSystem ? " · fixed system" : ""}${attachedFiles.length ? ` · ${attachedFiles.length} attached file(s)` : ""}</span></summary>
+             <div class="chat-prefix-body">
+               ${fixedSystem ? `<div><div class="muted">Fixed System Prompt</div><pre class="chat-pre-compact">${esc(fixedSystem)}</pre></div>` : ""}
+               ${attachedFiles.length ? `<div><div class="muted">Attached Files (deduplicated across turns)</div><pre class="chat-pre-compact">${esc(attachedFiles.join("\n"))}</pre></div>` : ""}
+             </div>
+           </details>`
+        : ""
+    }
+
+    <div id="chat-history-box" class="chat-history" aria-live="polite">
+      ${
+        !detail
+          ? `<div class="empty-state">Loading history...</div>`
+          : detail.messages.length === 0
+            ? `<div class="empty-state">Session has no messages yet. Send a message below.</div>`
+            : detail.messages
+                .map(
+                  (m) => `
+                  <div class="chat-msg ${m.role === "user" ? "user" : "assistant"}">
+                    <div class="chat-msg-role">${esc(m.role)}</div>
+                    <pre class="chat-msg-body">${esc(m.content)}</pre>
+                  </div>`
+                )
+                .join("")
+      }
+    </div>
+
+    <form id="chat-send-form" class="chat-composer">
+      <textarea id="c-reply-prompt" rows="3" placeholder="Send a follow-up message in this prefix-cached session (Ctrl+Enter to send)..." ${chatSending ? "disabled" : ""} required>${esc(chatReplyDraft)}</textarea>
+      <div class="chat-composer-bar">
+        <div class="row-inline">
+          <select id="c-reply-effort" aria-label="Reasoning effort" ${chatSending ? "disabled" : ""}>
+            <option value="" ${!chatDraftEffort ? "selected" : ""}>effort: default</option>
+            ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+          </select>
+          ${chatFeedback ? `<span class="editor-status ${chatFeedback.type}">${esc(chatFeedback.text)}</span>` : ""}
+        </div>
+        <button id="btn-chat-send" type="submit" class="btn primary" ${chatSending ? "disabled" : ""}>${chatSending ? "Sending..." : "Send"}</button>
+      </div>
+    </form>
+  `;
+
+  const historyBox = document.getElementById("chat-history-box");
+  if (historyBox) {
+    historyBox.scrollTop = historyBox.scrollHeight;
+  }
+
+  const sid = selectedSessionId;
+  document.getElementById("btn-chat-reload")?.addEventListener("click", () => {
+    void loadSessionHistory(sid);
+  });
+  document.getElementById("btn-chat-clear")?.addEventListener("click", () => {
+    void clearSelectedSession(sid);
+  });
+  document.getElementById("btn-chat-del")?.addEventListener("click", () => {
+    chatConfirmDeleteId = sid;
+    renderChatViewer();
+  });
+  document.getElementById("btn-chat-del-cancel")?.addEventListener("click", () => {
+    chatConfirmDeleteId = null;
+    renderChatViewer();
+  });
+  document.getElementById("btn-chat-del-confirm")?.addEventListener("click", () => {
+    chatConfirmDeleteId = null;
+    void deleteSelectedSession(sid);
+  });
+
+  const promptEl = document.getElementById("c-reply-prompt") as HTMLTextAreaElement | null;
+  promptEl?.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      (document.getElementById("chat-send-form") as HTMLFormElement | null)?.requestSubmit();
+    }
+  });
+
+  document.getElementById("chat-send-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const prompt = promptEl?.value.trim() || "";
+    const effort = ((document.getElementById("c-reply-effort") as HTMLSelectElement)?.value || "") as Effort | "";
+    chatDraftEffort = effort;
+    chatReplyDraft = prompt;
+    if (!prompt || chatSending) return;
+    void sendChatMessage({ session_id: sid, prompt, reasoning_effort: effort || undefined });
+  });
+}
+
+function isChatComposerDirty(): boolean {
+  const active = document.activeElement;
+  const replyEl = document.getElementById("c-reply-prompt") as HTMLTextAreaElement | null;
+  const newEl = document.getElementById("c-new-prompt") as HTMLTextAreaElement | null;
+  const sysEl = document.getElementById("c-new-system") as HTMLTextAreaElement | null;
+  if (replyEl && (active === replyEl || replyEl.value.trim().length > 0)) return true;
+  if (newEl && (active === newEl || newEl.value.trim().length > 0)) return true;
+  if (sysEl && (active === sysEl || sysEl.value.trim().length > 0)) return true;
+  return false;
+}
+
+async function refreshSessions(loadDetail = false, fromPoll = false) {
+  try {
+    const res = await app.callServerTool({ name: "app_get_sessions", arguments: {} });
+    const sc = res.structuredContent as { sessions?: SessionSummary[] } | undefined;
+    if (res.isError || !Array.isArray(sc?.sessions)) {
+      sessionsError = res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to load sessions";
+    } else {
+      sessionsList = sc.sessions;
+      sessionsError = null;
+      if (selectedSessionId && !sessionsList.some((s) => s.session_id === selectedSessionId)) {
+        selectedSessionId = null;
+        selectedSessionDetail = null;
+      }
+      if (!selectedSessionId && sessionsList.length > 0 && loadDetail && !selectedSessionDetail && !fromPoll) {
+        selectedSessionId = sessionsList[0].session_id;
+      }
+    }
+  } catch (err) {
+    sessionsError = String(err);
+  }
+  renderChatsRail();
+  if (fromPoll && isChatComposerDirty()) {
+    return;
+  }
+  if (loadDetail && selectedSessionId) {
+    await loadSessionHistory(selectedSessionId);
+  } else if (!fromPoll) {
+    renderChatViewer();
+  }
+}
+
+async function loadSessionHistory(sessionId: string) {
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_session_history",
+      arguments: { session_id: sessionId },
+    });
+    const sc = res.structuredContent as { session?: SessionDetail } | undefined;
+    if (res.isError || !sc?.session) {
+      chatFeedback = {
+        type: "err",
+        text: res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to load session history",
+      };
+    } else if (selectedSessionId === sessionId) {
+      selectedSessionDetail = sc.session;
+    }
+  } catch (err) {
+    chatFeedback = { type: "err", text: String(err) };
+  }
+  renderChatViewer();
+}
+
+async function clearSelectedSession(sessionId: string) {
+  try {
+    const res = await app.callServerTool({
+      name: "app_clear_session",
+      arguments: { session_id: sessionId },
+    });
+    const sc = res.structuredContent as { session?: SessionDetail; sessions?: SessionSummary[] } | undefined;
+    if (res.isError) {
+      chatFeedback = {
+        type: "err",
+        text: res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to clear session",
+      };
+    } else {
+      if (Array.isArray(sc?.sessions)) sessionsList = sc.sessions;
+      if (sc?.session && selectedSessionId === sessionId) selectedSessionDetail = sc.session;
+      chatFeedback = { type: "ok", text: `Cleared "${sessionId}"` };
+      showBanner("ok", `Cleared session "${sessionId}"`);
+    }
+  } catch (err) {
+    chatFeedback = { type: "err", text: String(err) };
+  }
+  renderChatsRail();
+  renderChatViewer();
+}
+
+async function deleteSelectedSession(sessionId: string) {
+  try {
+    const res = await app.callServerTool({
+      name: "app_delete_session",
+      arguments: { session_id: sessionId },
+    });
+    const sc = res.structuredContent as { sessions?: SessionSummary[] } | undefined;
+    if (res.isError) {
+      showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to delete session");
+      return;
+    }
+    if (Array.isArray(sc?.sessions)) sessionsList = sc.sessions;
+    if (selectedSessionId === sessionId) {
+      selectedSessionId = sessionsList[0]?.session_id || null;
+      selectedSessionDetail = null;
+    }
+    chatFeedback = null;
+    showBanner("ok", `Deleted session "${sessionId}"`);
+    renderChatsRail();
+    if (selectedSessionId) {
+      await loadSessionHistory(selectedSessionId);
+    } else {
+      renderChatViewer();
+    }
+  } catch (err) {
+    showBanner("err", `Failed to delete "${sessionId}": ${String(err)}`);
+  }
+}
+
+async function sendChatMessage(params: {
+  session_id: string;
+  prompt: string;
+  model?: string;
+  system?: string;
+  reasoning_effort?: Effort;
+}) {
+  if (chatSending) return;
+  chatSending = true;
+  chatFeedback = null;
+  renderChatViewer();
+  try {
+    const res = await app.callServerTool({
+      name: "app_send_session_message",
+      arguments: params,
+    });
+    const sc = res.structuredContent as
+      | { session?: SessionDetail; sessions?: SessionSummary[]; usage?: UsageRecord | null }
+      | undefined;
+    if (res.isError || !sc?.session) {
+      chatFeedback = {
+        type: "err",
+        text: res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to send message",
+      };
+    } else {
+      if (Array.isArray(sc.sessions)) sessionsList = sc.sessions;
+      selectedSessionId = sc.session.session_id;
+      selectedSessionDetail = sc.session;
+      chatReplyDraft = "";
+      chatNewDraft = null;
+      const cached = sc.usage?.cachedTokens ? ` (${fmtTok(sc.usage.cachedTokens)} cached)` : "";
+      chatFeedback = { type: "ok", text: `Reply received${cached}` };
+    }
+  } catch (err) {
+    chatFeedback = { type: "err", text: String(err) };
+  }
+  chatSending = false;
+  renderChatsRail();
+  renderChatViewer();
+  void refreshUsage();
 }
 
 async function refreshUsage() {
@@ -724,12 +1391,15 @@ async function refreshConfig(resetForm = false) {
     if (selectedAlias && !state.models[selectedAlias]) {
       selectedAlias = null;
     }
-    if (!selectedAlias) {
+    if (!selectedAlias && !formInitialized) {
       selectedAlias = state.defaultModel || Object.keys(state.models)[0] || null;
     }
     renderDefaults();
     renderModelsList();
     if (!formInitialized || resetForm) {
+      if (!selectedAlias && Object.keys(state.models).length > 0 && resetForm) {
+        selectedAlias = state.defaultModel || Object.keys(state.models)[0] || null;
+      }
       renderModelForm();
       formInitialized = true;
     }
@@ -741,20 +1411,24 @@ async function saveDefaults() {
   const defModel = (document.getElementById("g-default-model") as HTMLSelectElement).value;
   const defMax = Number((document.getElementById("g-default-max") as HTMLInputElement).value) || 128000;
   const defEffort = (document.getElementById("g-default-effort") as HTMLSelectElement).value as Effort;
-  const res = await app.callServerTool({
-    name: "app_set_defaults",
-    arguments: {
-      defaultModel: defModel,
-      defaultMaxTokens: defMax,
-      defaultReasoningEffort: defEffort,
-    },
-  });
-  if (res.isError) {
-    showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to save defaults");
-    return;
+  try {
+    const res = await app.callServerTool({
+      name: "app_set_defaults",
+      arguments: {
+        defaultModel: defModel,
+        defaultMaxTokens: defMax,
+        defaultReasoningEffort: defEffort,
+      },
+    });
+    if (res.isError) {
+      showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to save defaults");
+      return;
+    }
+    await refreshConfig(false);
+    showBanner("ok", "Global defaults saved");
+  } catch (err) {
+    showBanner("err", `Failed to save defaults: ${String(err)}`);
   }
-  await refreshConfig(false);
-  showBanner("ok", "Global defaults saved");
 }
 
 async function saveModelForm(e: Event) {
@@ -768,64 +1442,95 @@ async function saveModelForm(e: Event) {
   const maxBytesRaw = (document.getElementById("f-max-bytes") as HTMLInputElement).value.trim();
   const maxPromptRaw = (document.getElementById("f-max-prompt") as HTMLInputElement).value.trim();
   const effort = (document.getElementById("f-effort") as HTMLSelectElement).value;
-  const fallback = (document.getElementById("f-fallback") as HTMLInputElement).value.trim();
+  const fallbackItems = (document.getElementById("f-fallback") as HTMLInputElement).value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const fallbackModel =
+    fallbackItems.length > 1
+      ? fallbackItems
+      : fallbackItems.length === 1
+        ? fallbackItems[0]
+        : null;
   const desc = (document.getElementById("f-desc") as HTMLInputElement).value.trim();
   const pricingRaw = (document.getElementById("f-pricing") as HTMLInputElement).value.trim();
   const isDefault = (document.getElementById("f-default") as HTMLInputElement).checked;
 
   if (!alias || !baseUrl) {
-    showBanner("err", "Alias and Base URL are required");
+    editorFeedback = { alias: selectedAlias, type: "err", text: "Alias and Base URL are required" };
+    updateEditorInlineStatus();
     return;
   }
 
-  const res = await app.callServerTool({
-    name: "app_save_model",
-    arguments: {
-      alias,
-      previousAlias: selectedAlias,
-      model,
-      baseUrl,
-      apiKey,
-      clearApiKey: apiKey === "",
-      contextWindow: ctxRaw ? Number(ctxRaw) : null,
-      defaultMaxTokens: maxRaw ? Number(maxRaw) : null,
-      maxRequestBytes: maxBytesRaw ? Number(maxBytesRaw) : null,
-      maxPromptTokens: maxPromptRaw ? Number(maxPromptRaw) : null,
-      defaultReasoningEffort: effort || null,
-      fallbackModel: fallback || null,
-      pricing: pricingRaw || null,
-      description: desc || "",
-      setAsDefault: isDefault,
-    },
-  });
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_model",
+      arguments: {
+        alias,
+        previousAlias: selectedAlias,
+        model,
+        baseUrl,
+        apiKey,
+        clearApiKey: apiKey === "",
+        contextWindow: ctxRaw ? Number(ctxRaw) : null,
+        defaultMaxTokens: maxRaw ? Number(maxRaw) : null,
+        maxRequestBytes: maxBytesRaw ? Number(maxBytesRaw) : null,
+        maxPromptTokens: maxPromptRaw ? Number(maxPromptRaw) : null,
+        defaultReasoningEffort: effort || null,
+        fallbackModel,
+        pricing: pricingRaw || null,
+        description: desc || "",
+        setAsDefault: isDefault,
+      },
+    });
 
-  if (res.isError) {
-    showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to save model");
-    return;
+    if (res.isError) {
+      const msg = res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to save model";
+      editorFeedback = { alias: selectedAlias, type: "err", text: msg };
+      updateEditorInlineStatus();
+      return;
+    }
+    delete testStatus[alias];
+    selectedAlias = alias;
+    confirmDeleteAlias = null;
+    editorFeedback = { alias, type: "ok", text: `Saved "${alias}"` };
+    await refreshConfig(true);
+  } catch (err) {
+    editorFeedback = { alias: selectedAlias, type: "err", text: `Failed to save model: ${String(err)}` };
+    updateEditorInlineStatus();
   }
-  selectedAlias = alias;
-  await refreshConfig(true);
-  showBanner("ok", `Saved "${alias}"`);
 }
 
 async function deleteModel(alias: string) {
-  const res = await app.callServerTool({
-    name: "app_delete_model",
-    arguments: { alias },
-  });
-  if (res.isError) {
-    showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to delete");
-    return;
+  try {
+    const res = await app.callServerTool({
+      name: "app_delete_model",
+      arguments: { alias },
+    });
+    if (res.isError) {
+      showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to delete");
+      return;
+    }
+    delete testStatus[alias];
+    const wasSelected = selectedAlias === alias;
+    if (wasSelected) {
+      selectedAlias = null;
+      editorFeedback = null;
+    }
+    await refreshConfig(wasSelected);
+    showBanner("ok", `Deleted "${alias}"`);
+  } catch (err) {
+    showBanner("err", `Failed to delete "${alias}": ${String(err)}`);
   }
-  const wasSelected = selectedAlias === alias;
-  if (wasSelected) selectedAlias = null;
-  await refreshConfig(wasSelected);
-  showBanner("ok", `Deleted "${alias}"`);
 }
 
 async function testModel(alias: string) {
-  testStatus[alias] = { busy: true, text: "Testing..." };
+  if (editorFeedback?.alias === alias) {
+    editorFeedback = null;
+  }
+  testStatus[alias] = { busy: true, text: "Testing connection..." };
   renderModelsList();
+  if (selectedAlias === alias) updateEditorInlineStatus();
   try {
     const res = await app.callServerTool({
       name: "app_test_model",
@@ -837,6 +1542,7 @@ async function testModel(alias: string) {
     testStatus[alias] = { ok: false, text: String(err), busy: false };
   }
   renderModelsList();
+  if (selectedAlias === alias) updateEditorInlineStatus();
   void refreshUsage();
 }
 
@@ -857,6 +1563,9 @@ async function runHealthCheckAll() {
     } else {
       healthReport = sc;
       for (const item of sc.results) {
+        if (editorFeedback?.alias === item.alias) {
+          editorFeedback = null;
+        }
         testStatus[item.alias] = {
           ok: item.ok,
           busy: false,
@@ -876,6 +1585,7 @@ async function runHealthCheckAll() {
   healthBusy = false;
   renderHealth();
   renderModelsList();
+  updateEditorInlineStatus();
   renderHeaderPill();
   void refreshUsage();
 }
@@ -885,6 +1595,9 @@ app.ontoolresult = () => {
   void refreshConfig(false);
   void refreshJobs();
   void refreshUsage();
+  if (activeTab === "chats") {
+    void refreshSessions(Boolean(selectedSessionId), true);
+  }
 };
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
@@ -896,15 +1609,20 @@ async function boot() {
   renderHealth();
   renderJobs();
   renderUsage();
+  renderChatsRail();
+  renderChatViewer();
   await app.connect();
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  await Promise.all([refreshConfig(true), refreshJobs(), refreshUsage()]);
+  await Promise.all([refreshConfig(true), refreshJobs(), refreshUsage(), refreshSessions(false, true)]);
   setInterval(() => {
     if (document.visibilityState !== "hidden") {
       void refreshJobs();
       void refreshUsage();
+      if (activeTab === "chats" && !chatSending) {
+        void refreshSessions(Boolean(selectedSessionId), true);
+      }
     }
   }, 15_000);
 }
