@@ -40,21 +40,21 @@ const MAX_WAIT_SECONDS = 150;
 const APP_URI = "ui://external-models/panel.html";
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 523, 524]);
 const PROVIDER_DEAD_STATUSES = new Set([401, 402, 403]);
-const KEEPALIVE_DEAD_STATUSES = new Set([400, 401, 402, 403, 422, 429]);
+const KEEPALIVE_DEAD_STATUSES = new Set([400, 401, 402, 403, 422]);
 const KEEPALIVE_ENABLED = ["1", "true"].includes(
   (process.env.EXTERNAL_MODELS_KEEPALIVE || "").trim().toLowerCase()
 );
 const KEEPALIVE_INTERVAL_MS = (() => {
   const raw = (process.env.EXTERNAL_MODELS_KEEPALIVE_INTERVAL_MS || "").trim();
-  if (raw === "") return 240_000;
+  if (raw === "") return 210_000;
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 240_000;
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 210_000;
 })();
 const KEEPALIVE_MAX_PINGS = (() => {
   const raw = (process.env.EXTERNAL_MODELS_KEEPALIVE_MAX_PINGS || "").trim();
-  if (raw === "") return 2;
+  if (raw === "") return 5;
   const n = Number(raw);
-  return Number.isFinite(n) ? Math.max(0, Math.min(3, Math.trunc(n))) : 2;
+  return Number.isFinite(n) ? Math.max(0, Math.min(8, Math.trunc(n))) : 5;
 })();
 const KEEPALIVE_MIN_PROMPT_TOKENS = 1024;
 const KEEPALIVE_TIMEOUT_MS = 15_000;
@@ -85,6 +85,8 @@ const sessionDiskMtimes = new Map();
 const sessionLocks = new Map();
 const keepaliveTimers = new Map();
 const keepaliveDead = new Set();
+const keepaliveCooldownUntil = new Map();
+const promptCacheKeyRejected = new Set();
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 let lastSessionPruneAt = 0;
 let sessionPruneInFlight = null;
@@ -275,8 +277,8 @@ function stripReasoningBlocks(text) {
     .trim();
 }
 
-const SESSION_FILE_LOCK_STALE_MS = 30_000;
-const SESSION_FILE_LOCK_TIMEOUT_MS = 5_000;
+const SESSION_FILE_LOCK_STALE_MS = 10_000;
+const SESSION_FILE_LOCK_TIMEOUT_MS = 15_000;
 
 async function withSessionFileLock(sessionId, fn, opts = {}) {
   const id = validateSessionId(sessionId);
@@ -284,6 +286,7 @@ async function withSessionFileLock(sessionId, fn, opts = {}) {
   const lockPath = `${fp}.lock`;
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : SESSION_FILE_LOCK_TIMEOUT_MS;
   const staleMs = Number.isFinite(opts.staleMs) ? opts.staleMs : SESSION_FILE_LOCK_STALE_MS;
+  const lockToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
   await fsp.mkdir(SESSIONS_DIR, { recursive: true });
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
@@ -292,7 +295,7 @@ async function withSessionFileLock(sessionId, fn, opts = {}) {
     try {
       const fh = await fsp.open(lockPath, "wx");
       try {
-        await fh.writeFile(`${process.pid}:${Date.now()}\n`, "utf8").catch(() => {});
+        await fh.writeFile(`${lockToken}\n`, "utf8").catch(() => {});
       } finally {
         await fh.close().catch(() => {});
       }
@@ -320,7 +323,10 @@ async function withSessionFileLock(sessionId, fn, opts = {}) {
     return await fn();
   } finally {
     if (acquired) {
-      await fsp.unlink(lockPath).catch(() => {});
+      const current = await fsp.readFile(lockPath, "utf8").catch(() => "");
+      if (current === `${lockToken}\n`) {
+        await fsp.unlink(lockPath).catch(() => {});
+      }
     }
   }
 }
@@ -905,8 +911,15 @@ async function compactSession(sessionId, opts = {}) {
         },
       ];
       const finalSession = await withSessionFileLock(id, async () => {
-        const fresh = (await loadSession(id)) || session;
-        fresh.messages = [...anchor, ...compactedPair, ...recent];
+        const fresh = await loadSession(id);
+        if (!fresh || fresh.createdAt !== session.createdAt || fresh.messages.length < session.messages.length) {
+          throw new Error(`Session "${id}" was reset or deleted during compaction`);
+        }
+        const tail =
+          fresh.messages.length > session.messages.length
+            ? fresh.messages.slice(session.messages.length)
+            : [];
+        fresh.messages = [...anchor, ...compactedPair, ...recent, ...tail];
         fresh.attached_files = keepFiles;
         if (fresh.attached_stamps && typeof fresh.attached_stamps === "object") {
           for (const stampKey of Object.keys(fresh.attached_stamps)) {
@@ -1001,6 +1014,10 @@ function persistJob(job) {
     outputLines: job.outputLines ?? null,
     error: job.error ?? null,
     usage: job.usage ?? null,
+    chatSessionId: job.chatSessionId ?? job.sessionId ?? null,
+    turnIndex: typeof job.turnIndex === "number" ? job.turnIndex : (job.usage?.turnIndex ?? null),
+    gateway: job.gateway ?? job.usage?.gateway ?? null,
+    fallbackFrom: job.fallbackFrom ?? job.usage?.fallbackFrom ?? null,
   };
   const payload = JSON.stringify(serializable, null, 2) + "\n";
   const prev = job._persistChain || Promise.resolve();
@@ -1784,11 +1801,9 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
   }
 
   const seen = new Set();
-  const attached = [];
-  const newlyAttached = [];
+  const fileEntries = [];
   const stamps = {};
   const refreshedFiles = new Set();
-  const parts = [`[Task Overview]\n${String(prompt || "").slice(0, 600)}`];
   // Same-request overlap: a full file (or a wider range of it) passed alongside narrower slices makes the slices redundant.
   const requestFullFiles = new Set();
   const requestRangesByFile = new Map();
@@ -1850,11 +1865,21 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
 
     let buf;
     let postReadStamp = stamp;
+    const MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024;
+    const MAX_RANGE_FILE_BYTES = 64 * 1024 * 1024;
     try {
       const fh = await fsp.open(item.filePath, "r");
       try {
-        buf = await fh.readFile();
         const fhStat = await fh.stat();
+        if (fhStat.size > MAX_SINGLE_FILE_BYTES && item.start === null) {
+          skipped.push({ path: canonicalSpec, reason: `file_too_large (${fhStat.size} > ${MAX_SINGLE_FILE_BYTES} bytes; use :start-end range)` });
+          continue;
+        }
+        if (fhStat.size > MAX_RANGE_FILE_BYTES) {
+          skipped.push({ path: canonicalSpec, reason: `file_too_large (${fhStat.size} > ${MAX_RANGE_FILE_BYTES} bytes)` });
+          continue;
+        }
+        buf = await fh.readFile();
         postReadStamp = fileStamp(fhStat) || stamp;
       } finally {
         await fh.close().catch(() => {});
@@ -1880,9 +1905,13 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
 
     if (item.start !== null && item.end !== null) {
       const lines = content.split(/\r?\n/);
+      if (item.start > lines.length) {
+        skipped.push({ path: canonicalSpec, reason: "range_out_of_bounds" });
+        continue;
+      }
       const clampedEnd = Math.min(item.end, lines.length);
       const slice = lines
-        .slice(item.start - 1, item.end)
+        .slice(item.start - 1, clampedEnd)
         .map((line, i) => `${item.start + i}: ${line}`)
         .join("\n");
       block = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}${updatedTag}) ===\n${slice}\n=== END FILE ===`;
@@ -1894,25 +1923,40 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
       sliceBytes = buf.length;
       lineCount = content === "" ? 0 : content.split(/\r?\n/).length;
     }
-    parts.push(block);
-    newlyAttached.push(canonicalSpec);
     if (postReadStamp) stamps[fullFileKey] = postReadStamp;
     if (changedOnDisk) refreshedFiles.add(fullFileKey);
-    attached.push({
-      path: labelPath,
-      range: rangeStr,
-      bytes: sliceBytes,
-      lines: lineCount,
-      estTokens: estimateTokens(block),
-      ...(changedOnDisk ? { updated: true } : {}),
+    fileEntries.push({
+      sortPath: fullFileKey,
+      sortStart: item.start ?? -1,
+      sortEnd: item.end ?? -1,
+      block,
+      canonicalSpec,
+      attachedItem: {
+        path: labelPath,
+        range: rangeStr,
+        bytes: sliceBytes,
+        lines: lineCount,
+        estTokens: estimateTokens(block),
+        ...(changedOnDisk ? { updated: true } : {}),
+      },
     });
   }
 
   const extra = { stamps, refreshedFiles: [...refreshedFiles] };
-  if (attached.length === 0) {
-    return { userContent: prompt, attached, skipped, newlyAttached, ...extra };
+  if (fileEntries.length === 0) {
+    return { userContent: prompt, attached: [], skipped, newlyAttached: [], ...extra };
   }
 
+  // Canonical file-first layout: sort file blocks deterministically by normalized path/range and place prompt LAST
+  // so parallel shards / sibling sessions on the same files share the Turn-1 prefix.
+  fileEntries.sort((a, b) => {
+    if (a.sortPath !== b.sortPath) return a.sortPath < b.sortPath ? -1 : 1;
+    if (a.sortStart !== b.sortStart) return a.sortStart - b.sortStart;
+    return a.sortEnd - b.sortEnd;
+  });
+  const parts = fileEntries.map((e) => e.block);
+  const attached = fileEntries.map((e) => e.attachedItem);
+  const newlyAttached = fileEntries.map((e) => e.canonicalSpec);
   parts.push(`[Task Instructions]\n${prompt}`);
   return { userContent: parts.join("\n\n"), attached, skipped, newlyAttached, ...extra };
 }
@@ -2579,6 +2623,55 @@ function suggestAlternativeModel(config, currentKey, requestBytes, estPromptToke
   return candidates[0][0];
 }
 
+function gatewayHost(baseUrl) {
+  if (!baseUrl) return null;
+  try {
+    return new URL(String(baseUrl)).host || String(baseUrl);
+  } catch {
+    return String(baseUrl);
+  }
+}
+
+function derivePromptCacheKey(args, messages) {
+  // Prefer file-anchor prefix hash whenever files are present so sibling sessions and parallel fan-outs
+  // on the same files route to the same KV cache backend, and remain stable across turns / compact.
+  if (Array.isArray(messages) && messages.length > 0) {
+    const prefixParts = [];
+    let hasFiles = false;
+    for (const m of messages) {
+      if (!m || typeof m.content !== "string") continue;
+      if (m.role === "system") {
+        prefixParts.push(`sys:${m.content}`);
+      } else if (m.role === "user") {
+        const endFileIdx = m.content.lastIndexOf("=== END FILE ===");
+        const idx =
+          endFileIdx > 0
+            ? m.content.indexOf("\n\n[Task Instructions]\n", endFileIdx)
+            : m.content.indexOf("\n\n[Task Instructions]\n");
+        if (idx > 0 && m.content.startsWith("=== FILE:")) {
+          prefixParts.push(`files:${m.content.slice(0, idx)}`);
+          hasFiles = true;
+        } else if (m.content.startsWith("=== FILE:")) {
+          prefixParts.push(`files:${m.content}`);
+          hasFiles = true;
+        }
+        break;
+      }
+    }
+    if (hasFiles) {
+      const staticPrefix = prefixParts.join("\n");
+      return `pfx-${crypto.createHash("sha256").update(staticPrefix).digest("hex").slice(0, 32)}`;
+    }
+  }
+  const sid = typeof args?.session_id === "string" ? args.session_id.trim() : "";
+  if (sid) {
+    return sid.length <= 64
+      ? sid
+      : `sess-${crypto.createHash("sha256").update(sid).digest("hex").slice(0, 48)}`;
+  }
+  return null;
+}
+
 function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = null) {
   const defaultMaxTokens = entry.defaultMaxTokens ?? config.defaultMaxTokens ?? 128000;
   const coercedMax =
@@ -2632,6 +2725,10 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
   if (effectiveReasoningEffort) body.reasoning_effort = effectiveReasoningEffort;
   if (typeof args.temperature === "number") body.temperature = args.temperature;
   if (entry.streamUsage !== false) body.stream_options = { include_usage: true };
+  if (entry.promptCacheKey === true && !entry.maxRequestBytes && !promptCacheKeyRejected.has(providerKey(entry))) {
+    const cacheKey = derivePromptCacheKey(args, messages);
+    if (cacheKey) body.prompt_cache_key = cacheKey;
+  }
 
   const serialized = JSON.stringify(body);
   const requestBytes = Buffer.byteLength(serialized, "utf8");
@@ -2858,11 +2955,11 @@ function cancelAllKeepalives() {
 
 process.on("exit", cancelAllKeepalives);
 
-function scheduleKeepaliveStep(sessionId, modelKey, expectedUpdatedAt, remainingPings, token) {
+function scheduleKeepaliveStep(sessionId, modelKey, expectedUpdatedAt, remainingPings, token, delayMs = KEEPALIVE_INTERVAL_MS) {
   if (remainingPings <= 0) return;
   const timer = setTimeout(() => {
     void runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainingPings, token);
-  }, KEEPALIVE_INTERVAL_MS);
+  }, delayMs);
   timer.unref();
   keepaliveTimers.set(sessionId, { timer, token });
 }
@@ -2886,8 +2983,11 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     keepaliveTimers.delete(sessionId);
     return;
   }
-  const resolvedModelKey = (fresh.model && config.models?.[fresh.model] ? fresh.model : modelKey) || "";
+  const resolvedModelKey =
+    (modelKey && config.models?.[modelKey] ? modelKey : "") ||
+    (fresh.model && config.models?.[fresh.model] ? fresh.model : "");
   const entry = resolvedModelKey ? config.models?.[resolvedModelKey] : null;
+  const pk = entry ? providerKey(entry) : "";
   if (
     !entry ||
     !entry.baseUrl ||
@@ -2897,20 +2997,37 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     String(entry?.model || "").toLowerCase().endsWith("-free") ||
     /eide\.pro/i.test(String(entry.baseUrl)) ||
     entry.maxRequestBytes ||
-    keepaliveDead.has(providerKey(entry))
+    keepaliveDead.has(pk)
   ) {
     keepaliveTimers.delete(sessionId);
     return;
   }
+  const cooldownUntil = keepaliveCooldownUntil.get(pk) || 0;
+  if (cooldownUntil > Date.now()) {
+    const waitMs = cooldownUntil - Date.now();
+    if (waitMs <= KEEPALIVE_INTERVAL_MS) {
+      scheduleKeepaliveStep(sessionId, modelKey, expectedUpdatedAt, remainingPings, token, waitMs);
+    } else {
+      keepaliveTimers.delete(sessionId);
+    }
+    return;
+  }
 
+  const kaMessages = [...buildSessionMessages(fresh), { role: "user", content: "." }];
   const body = {
     model: entry.model || resolvedModelKey,
-    messages: [...buildSessionMessages(fresh), { role: "user", content: "." }],
+    messages: kaMessages,
     max_tokens: 1,
+    reasoning_effort: "low",
     stream: false,
   };
+  if (entry.promptCacheKey === true && !promptCacheKeyRejected.has(pk)) {
+    const cacheKey = derivePromptCacheKey({ session_id: sessionId }, kaMessages);
+    if (cacheKey) body.prompt_cache_key = cacheKey;
+  }
   const baseUrl = entry.baseUrl.replace(/\/+$/, "");
   const startedAt = Date.now();
+  let uncachedPing = false;
   try {
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -2923,8 +3040,28 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     });
     const rawText = await res.text().catch(() => "");
     if (!res.ok) {
+      if ((res.status === 400 || res.status === 422) && body.prompt_cache_key && /prompt_cache_key/i.test(rawText)) {
+        promptCacheKeyRejected.add(pk);
+        if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+        return;
+      }
+      if (res.status === 429) {
+        const retryAfterRaw = Number(res.headers.get("retry-after"));
+        const retryAfterMs =
+          Number.isFinite(retryAfterRaw) && retryAfterRaw > 0 ? Math.min(300_000, Math.trunc(retryAfterRaw * 1000)) : 0;
+        const cooldownMs = Math.max(retryAfterMs, Math.min(60_000, KEEPALIVE_INTERVAL_MS * 2));
+        keepaliveCooldownUntil.set(pk, Date.now() + cooldownMs);
+        if (keepaliveTimers.get(sessionId)?.token === token) {
+          if (remainingPings > 1 && !sessionLocks.has(sessionId)) {
+            scheduleKeepaliveStep(sessionId, resolvedModelKey, expectedUpdatedAt, remainingPings - 1, token, cooldownMs);
+          } else {
+            keepaliveTimers.delete(sessionId);
+          }
+        }
+        return;
+      }
       if (KEEPALIVE_DEAD_STATUSES.has(res.status)) {
-        keepaliveDead.add(providerKey(entry));
+        keepaliveDead.add(pk);
       }
       if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
       return;
@@ -2937,12 +3074,19 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     }
     const usageObj = data?.usage || data?.usageMetadata || null;
     const norm = normalizeUsage(usageObj);
+    if (norm && norm.promptTokens > 0 && norm.cachedTokens < norm.promptTokens * 0.5) {
+      uncachedPing = true;
+    }
     const { pricing } = resolvePricing(entry);
     const { costUsd, tier } = computeCost(norm, pricing);
     const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(1));
     void recordUsage({
       ts: new Date().toISOString(),
       session: SESSION_ID,
+      chatSessionId: sessionId || null,
+      turnIndex: Math.floor(fresh.messages.length / 2),
+      gateway: gatewayHost(entry.baseUrl),
+      fallbackFrom: null,
       source: "keepalive",
       jobId: null,
       model: resolvedModelKey,
@@ -2963,7 +3107,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
   }
 
   if (keepaliveTimers.get(sessionId)?.token !== token) return;
-  if (remainingPings > 1 && !sessionLocks.has(sessionId) && !keepaliveDead.has(providerKey(entry))) {
+  if (!uncachedPing && remainingPings > 1 && !sessionLocks.has(sessionId) && !keepaliveDead.has(pk)) {
     scheduleKeepaliveStep(sessionId, resolvedModelKey, expectedUpdatedAt, remainingPings - 1, token);
   } else {
     keepaliveTimers.delete(sessionId);
@@ -2975,23 +3119,30 @@ function armSessionKeepalive(session, prepared, callRes) {
   const sessionId = session.session_id;
   cancelKeepalive(sessionId);
   if (KEEPALIVE_MAX_PINGS <= 0) return;
-  if (callRes?._fallbackUsed) return;
   if (!Array.isArray(session.messages) || session.messages.length < 2) return;
 
-  const modelKey = session.model || prepared?.modelKey || "";
+  const actualCandidate = callRes?._actualModel;
+  const modelKey =
+    (actualCandidate && prepared?.models?.[actualCandidate] ? actualCandidate : "") ||
+    session.model ||
+    prepared?.modelKey ||
+    "";
   const entry = (modelKey && prepared?.models?.[modelKey]) || prepared?.entry || null;
   if (!entry || !entry.baseUrl || !entry.apiKey || !String(entry.apiKey).trim()) return;
   if (prepared?.keepWarm === false) return;
   const optedIn = prepared?.keepWarm === true || KEEPALIVE_ENABLED || entry.keepWarm === true;
   if (!optedIn) return;
   if (modelKey.endsWith("-free") || /eide\.pro/i.test(String(entry.baseUrl)) || entry.maxRequestBytes) return;
-  if (keepaliveDead.has(providerKey(entry))) return;
+  const pk = providerKey(entry);
+  if (keepaliveDead.has(pk)) return;
 
   const estPromptTokens = estimateTokens(buildSessionMessages(session).map((m) => m.content).join("\n"));
   if (estPromptTokens < KEEPALIVE_MIN_PROMPT_TOKENS) return;
 
+  const cooldownUntil = keepaliveCooldownUntil.get(pk) || 0;
+  const delayMs = cooldownUntil > Date.now() ? Math.max(KEEPALIVE_INTERVAL_MS, cooldownUntil - Date.now()) : KEEPALIVE_INTERVAL_MS;
   const token = Symbol("keepalive");
-  scheduleKeepaliveStep(sessionId, modelKey, session.updatedAt, KEEPALIVE_MAX_PINGS, token);
+  scheduleKeepaliveStep(sessionId, modelKey, session.updatedAt, KEEPALIVE_MAX_PINGS, token, delayMs);
 }
 
 async function commitSessionTurn(prepared, callRes) {
@@ -3024,7 +3175,7 @@ async function commitSessionTurn(prepared, callRes) {
         createdAt: now,
         updatedAt: now,
       };
-    } else if (prepared.explicitModel || callRes?._providerDeadFallback) {
+    } else if (prepared.explicitModel) {
       session.model = actualModel;
       session.upstreamModel = upstreamModel;
     } else if (upstreamModel) {
@@ -3129,21 +3280,29 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
 
   const result = await fetchWithRetries(`${baseUrl}/chat/completions`, fetchOpts, retryOpts);
   let finalResult = result;
-  // Some gateways reject stream_options; retry once without it.
-  if (
-    !result.ok &&
-    (result.status === 400 || result.status === 422) &&
-    body.stream_options &&
-    /stream_options|include_usage/i.test(String(result.rawText || ""))
-  ) {
-    const retryBody = {
-      model: body.model,
-      messages: body.messages,
-      max_tokens: body.max_tokens,
-      stream: body.stream,
-    };
-    if (body.reasoning_effort !== undefined) retryBody.reasoning_effort = body.reasoning_effort;
-    if (body.temperature !== undefined) retryBody.temperature = body.temperature;
+  // Some gateways reject prompt_cache_key or stream_options with 400/422; strip and retry.
+  let retryBody = null;
+  for (let stripAttempt = 0; stripAttempt < 2; stripAttempt += 1) {
+    if (finalResult.ok || (finalResult.status !== 400 && finalResult.status !== 422)) break;
+    const errTxt = String(finalResult.rawText || "");
+    const cur = retryBody || { ...body };
+    let changed = false;
+    if (
+      cur.prompt_cache_key !== undefined &&
+      (/prompt_cache_key/i.test(errTxt) ||
+        (!/stream_options|include_usage/i.test(errTxt) &&
+          /unknown.*field|extra.*forbid|unrecognized|additional properties|unsupported.*param/i.test(errTxt)))
+    ) {
+      delete cur.prompt_cache_key;
+      promptCacheKeyRejected.add(providerKey(entry));
+      changed = true;
+    }
+    if (cur.stream_options !== undefined && /stream_options|include_usage/i.test(errTxt)) {
+      delete cur.stream_options;
+      changed = true;
+    }
+    if (!changed) break;
+    retryBody = cur;
     serialized = JSON.stringify(retryBody);
     finalResult = await fetchWithRetries(`${baseUrl}/chat/completions`, { ...fetchOpts, body: serialized }, retryOpts);
   }
@@ -3217,6 +3376,10 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
   const usageRecord = {
     ts: new Date().toISOString(),
     session: SESSION_ID,
+    chatSessionId: ctx.chatSessionId || null,
+    turnIndex: typeof ctx.turnIndex === "number" ? ctx.turnIndex : null,
+    gateway: gatewayHost(entry.baseUrl),
+    fallbackFrom: ctx.fallbackFrom || null,
     source: ctx.source || "ask",
     jobId: ctx.jobId || null,
     model: modelKey,
@@ -3287,13 +3450,22 @@ function providerKey(entry) {
   return `${baseUrl}::${apiKey}`;
 }
 
+function providerModelKey(entry, modelKey) {
+  return `${providerKey(entry)}::${String(modelKey || "").trim()}`;
+}
+
+function isProviderOrModelDead(entry, modelKey, deadProviders) {
+  if (!deadProviders || deadProviders.size === 0) return false;
+  return deadProviders.has(providerKey(entry)) || deadProviders.has(providerModelKey(entry, modelKey));
+}
+
 function findNextViableFallback(queue, seen, models, messages, args, config, deadProviders = null) {
   while (queue.length > 0) {
     const candidate = queue.shift();
     if (!candidate || !models[candidate]) continue;
     const entry = models[candidate];
     if (
-      (!deadProviders || !deadProviders.has(providerKey(entry))) &&
+      !isProviderOrModelDead(entry, candidate, deadProviders) &&
       isHopViable(entry, candidate, messages, args, config)
     ) {
       return candidate;
@@ -3340,7 +3512,10 @@ async function callExternalModel(args, opts = {}) {
       // Leave budget for a viable fallback only: cap this hop to a share of the remaining shared deadline
       const remaining = Math.max(1000, deadlineMs - (Date.now() - startedAt));
       const hopMs = hasNext ? Math.floor(remaining * (opts.hopShare || 0.6)) : remaining;
-      const hopSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(hopMs)]);
+      const hopSignal =
+        typeof AbortSignal.any === "function"
+          ? AbortSignal.any([controller.signal, AbortSignal.timeout(hopMs)])
+          : controller.signal;
 
       try {
         const res = await invokeEntry(currentEntry, currentKey, messages, args, config, {
@@ -3355,6 +3530,9 @@ async function callExternalModel(args, opts = {}) {
           includeReasoning: args.include_reasoning === true,
           source: opts.source,
           jobId: opts.jobId,
+          chatSessionId: prepared.sessionMeta?.session_id || null,
+          turnIndex: prepared.sessionMeta ? Math.floor((prepared.sessionMeta.historyCount || 0) / 2) + 1 : 1,
+          fallbackFrom: currentKey !== modelKey ? modelKey : null,
           fileMeta,
           plan: currentKey === modelKey ? plan : undefined,
         });
@@ -3381,9 +3559,13 @@ async function callExternalModel(args, opts = {}) {
         failures.push({ key: currentKey, message: String(err?.message || err) });
         if (controller.signal.aborted) break;
         if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus)) {
-          deadProviders.add(providerKey(currentEntry));
+          if (err?.httpStatus === 403) {
+            deadProviders.add(providerModelKey(currentEntry, currentKey));
+          } else {
+            deadProviders.add(providerKey(currentEntry));
+          }
         }
-        if (nextKey && models[nextKey] && deadProviders.has(providerKey(models[nextKey]))) {
+        if (nextKey && models[nextKey] && isProviderOrModelDead(models[nextKey], nextKey, deadProviders)) {
           enqueueFallbacks(nextKey, models, queue, seen);
           currentKey = findNextViableFallback(queue, seen, models, messages, args, config, deadProviders);
         } else {
@@ -3519,6 +3701,10 @@ function startBackgroundJob(args, prepared, sessionId = null) {
     usage: null,
     promise: null,
     sessionId: sessionId || null,
+    chatSessionId: sessionId || null,
+    turnIndex: prepared?.sessionMeta ? Math.floor((prepared.sessionMeta.historyCount || 0) / 2) + 1 : 1,
+    gateway: gatewayHost(prepared?.entry?.baseUrl),
+    fallbackFrom: null,
   };
   jobs.set(jobId, job);
   void persistJob(job);
@@ -3550,6 +3736,12 @@ function startBackgroundJob(args, prepared, sessionId = null) {
       job.status = "done";
       job.text = res.content?.[0]?.text ?? "";
       job.usage = res._usage ?? null;
+      if (res._usage) {
+        if (res._usage.chatSessionId !== undefined) job.chatSessionId = res._usage.chatSessionId;
+        if (typeof res._usage.turnIndex === "number") job.turnIndex = res._usage.turnIndex;
+        if (res._usage.gateway !== undefined) job.gateway = res._usage.gateway;
+        if (res._usage.fallbackFrom !== undefined) job.fallbackFrom = res._usage.fallbackFrom;
+      }
       if (res._spill?.spilled) {
         job.spilled = true;
         job.outputPath = res._spill.outputPath;
@@ -3595,6 +3787,20 @@ async function runSyncAsk(args, opts = {}) {
   }
   const result = await callExternalModel(args, { ...SYNC_OPTS, source: opts.source || "ask", prepared });
   return { dryRun: false, result, session: null, prepared };
+}
+
+function maskConfigForUi(config) {
+  const maskedModels = {};
+  for (const [alias, m] of Object.entries(config?.models || {})) {
+    const rawKey = typeof m?.apiKey === "string" ? m.apiKey : "";
+    const maskedKey = rawKey
+      ? rawKey.length >= 16
+        ? `••••${rawKey.slice(-4)}`
+        : "***"
+      : "";
+    maskedModels[alias] = { ...m, apiKey: maskedKey, hasApiKey: Boolean(rawKey) };
+  }
+  return withPricingMeta({ ...config, models: maskedModels });
 }
 
 function withPricingMeta(config) {
@@ -3760,10 +3966,9 @@ async function handleRequest(msg) {
       }
 
       if (name === "app_get_config") {
-        const config = loadConfig();
         sendResult(id, {
           content: [{ type: "text", text: "ok" }],
-          structuredContent: withPricingMeta(config),
+          structuredContent: maskConfigForUi(loadConfig()),
         });
         return;
       }
@@ -4031,7 +4236,7 @@ async function handleRequest(msg) {
         saveConfig(config);
         sendResult(id, {
           content: [{ type: "text", text: "Defaults updated" }],
-          structuredContent: withPricingMeta(config),
+          structuredContent: maskConfigForUi(config),
         });
         return;
       }
@@ -4100,6 +4305,7 @@ async function handleRequest(msg) {
         }
         if (prev.streamUsage === false) entry.streamUsage = false;
         if (prev.keepWarm === true) entry.keepWarm = true;
+        if (prev.promptCacheKey === true) entry.promptCacheKey = true;
         if (args.pricing === undefined) {
           if (prev.pricing !== undefined) entry.pricing = prev.pricing;
         } else if (args.pricing !== null && args.pricing !== "") {
@@ -4133,7 +4339,7 @@ async function handleRequest(msg) {
         sendNotification("notifications/tools/list_changed", {});
         sendResult(id, {
           content: [{ type: "text", text: `Saved ${alias}` }],
-          structuredContent: withPricingMeta(config),
+          structuredContent: maskConfigForUi(config),
         });
         return;
       }
@@ -4150,7 +4356,7 @@ async function handleRequest(msg) {
         }
         sendResult(id, {
           content: [{ type: "text", text: `Deleted ${args.alias}` }],
-          structuredContent: withPricingMeta(config),
+          structuredContent: maskConfigForUi(config),
         });
         return;
       }

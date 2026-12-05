@@ -578,7 +578,7 @@ describe("hooks/ask-guard.mjs", () => {
     assert.deepEqual(peekMulti, { decision: "allow" });
   });
 
-  it("EXTERNAL_MODELS_AUTO_SESSION=1 injects auto-<repo>-<modelSlug>, respects exclusions, conflicts, size/age resets, and folds history bytes", async () => {
+  it("AUTO_SESSION is enabled by default (opt-out =0), injects auto-<repo>-<modelSlug>, attaches short follow-ups to warm sessions, respects exclusions/conflicts/size(512K)/age resets", async () => {
     const autoTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-auto-"));
     const autoSessionsDir = path.join(autoTmp, "sessions");
     const repoDir = path.join(autoTmp, "My Cool_Repo");
@@ -593,14 +593,24 @@ describe("hooks/ask-guard.mjs", () => {
       EXTERNAL_MODELS_CONFIG_PATH: configPath,
       EXTERNAL_MODELS_SESSIONS_DIR: autoSessionsDir,
     };
-    const autoEnv = { ...baseEnv, EXTERNAL_MODELS_AUTO_SESSION: "1" };
+    const disabledEnv = { ...baseEnv, EXTERNAL_MODELS_AUTO_SESSION: "0" };
+    const autoEnv = { ...baseEnv };
 
     try {
-      // 1. Disabled by default when EXTERNAL_MODELS_AUTO_SESSION is not set
-      const disabledOut = runGuard(
+      // 1. Enabled by default when EXTERNAL_MODELS_AUTO_SESSION is unset; disabled when "0"
+      const defaultOnOut = runGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2500) },
         baseEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(defaultOnOut.decision, "allow");
+      assert.equal(defaultOnOut.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+
+      const disabledOut = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2500) },
+        disabledEnv,
         { cwd: repoDir }
       );
       assert.equal(disabledOut.decision, "allow");
@@ -688,7 +698,7 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(sysConflict.decision, "allow");
       assert.equal(sysConflict.overwrite?.session_id, undefined);
 
-      // ~10KB history + 2.5KB prompt >= 12KB -> downgrades high -> medium AND injects session_id
+      // ~10KB auto-session history + 2.5KB prompt: injects session_id without downgrading reasoning_effort
       const folded = runGuard(
         "sync",
         { model: "gpt-6.2-sol", reasoning_effort: "high", prompt: "P".repeat(2500) },
@@ -697,10 +707,62 @@ describe("hooks/ask-guard.mjs", () => {
       );
       assert.equal(folded.decision, "allow");
       assert.equal(folded.overwrite?.session_id, autoId);
-      assert.equal(folded.overwrite?.reasoning_effort, "medium");
+      assert.equal(folded.overwrite?.reasoning_effort, undefined);
       assert.equal(folded.overwrite?.reset_session, undefined);
 
-      // 6. Existing auto-session >= 24 KB sets overwrite.reset_session = true
+      // 5b. Short file-less follow-up (<2048 B, 0 files) ALWAYS attaches to an existing warm autoSession
+      const shortFollowUp = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "Now explain line 42 briefly" },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(shortFollowUp.decision, "allow");
+      assert.equal(shortFollowUp.overwrite?.session_id, autoId);
+      assert.equal(shortFollowUp.overwrite?.reset_session, undefined);
+
+      // 5c. 60KB warm autoSession in sync mode with a 30B prompt is ALLOWED (never denied by 40KB sync cap)
+      await fsp.writeFile(
+        path.join(autoSessionsDir, `${autoId}.json`),
+        JSON.stringify({
+          session_id: autoId,
+          model: "gpt-6.2-sol",
+          system: null,
+          messages: [
+            { role: "user", content: "U".repeat(30_000) },
+            { role: "assistant", content: "A".repeat(30_000) },
+          ],
+          updatedAt: new Date().toISOString(),
+        })
+      );
+      const warm60kSync = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "What does line 42 return here?" },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(warm60kSync.decision, "allow", "60KB autoSession must not cause sync 40KB deny on a 30B prompt");
+      assert.equal(warm60kSync.overwrite?.session_id, autoId);
+      assert.equal(warm60kSync.overwrite?.reset_session, undefined);
+
+      // 5d. Lane isolation: separate conversation_id payloads derive distinct autoSession IDs
+      const convA = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
+        autoEnv,
+        { cwd: repoDir, conversation_id: "lane-alpha" }
+      );
+      const convB = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
+        autoEnv,
+        { cwd: repoDir, conversation_id: "lane-beta" }
+      );
+      assert.equal(convA.overwrite?.session_id, "auto-my-cool_repo-lane-alpha-gpt-6.2-sol");
+      assert.equal(convB.overwrite?.session_id, "auto-my-cool_repo-lane-beta-gpt-6.2-sol");
+      assert.notEqual(convA.overwrite?.session_id, convB.overwrite?.session_id);
+
+      // 6. Existing auto-session >= 1.2 MB sets overwrite.reset_session = true (while 26 KB does NOT reset)
       await fsp.writeFile(
         path.join(autoSessionsDir, `${autoId}.json`),
         JSON.stringify({
@@ -710,6 +772,29 @@ describe("hooks/ask-guard.mjs", () => {
           messages: [
             { role: "user", content: "U".repeat(13_000) },
             { role: "assistant", content: "A".repeat(13_000) },
+          ],
+          updatedAt: new Date().toISOString(),
+        })
+      );
+      const mediumKeep = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(mediumKeep.decision, "allow");
+      assert.equal(mediumKeep.overwrite?.session_id, autoId);
+      assert.equal(mediumKeep.overwrite?.reset_session, undefined);
+
+      await fsp.writeFile(
+        path.join(autoSessionsDir, `${autoId}.json`),
+        JSON.stringify({
+          session_id: autoId,
+          model: "gpt-6.2-sol",
+          system: null,
+          messages: [
+            { role: "user", content: "U".repeat(1_050_000) },
+            { role: "assistant", content: "A".repeat(1_050_000) },
           ],
           updatedAt: new Date().toISOString(),
         })

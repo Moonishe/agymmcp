@@ -14,6 +14,7 @@
  * Always fails open on unexpected errors.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,9 +35,11 @@ const SESSIONS_DIR =
       ? path.join(path.dirname(process.env.EXTERNAL_MODELS_JOBS_DIR.trim()), "sessions")
       : path.join(DATA_DIR, "sessions"));
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
-const AUTO_SESSION_ENABLED = (process.env.EXTERNAL_MODELS_AUTO_SESSION || "").trim() === "1";
-const AUTO_SESSION_MAX_HISTORY_BYTES = 24 * 1024;
-const AUTO_SESSION_MAX_AGE_MS = 45 * 60 * 1000;
+const AUTO_SESSION_ENABLED = !["0", "false", "off", "no"].includes(
+  (process.env.EXTERNAL_MODELS_AUTO_SESSION || "1").trim().toLowerCase()
+);
+const AUTO_SESSION_MAX_HISTORY_BYTES = 2_048_000;
+const AUTO_SESSION_MAX_AGE_MS = 20 * 60 * 1000;
 const FAIL_OPEN = JSON.stringify({ decision: "allow" });
 const DENY_REASON =
   "Use start_external_task (adaptive wait_seconds: 135; call get_external_task only if status is running)";
@@ -358,10 +361,20 @@ function deriveAutoSessionId(args, payload, modelKey) {
     const gitRoot = findGitRootDir(cwdAbs);
     repoName = path.basename(gitRoot || cwdAbs);
   }
-  const modelSlug = slugifySessionPart(modelKey, "default").slice(0, 36);
-  const maxRepoLen = Math.max(8, 80 - 6 - modelSlug.length); // "auto-" (5) + "-" (1)
+  const rawConv = payload?.conversation_id || payload?.conversationId || payload?.session_id || "";
+  let convTag = "";
+  if (typeof rawConv === "string" && rawConv.trim()) {
+    const cleanedConv = slugifySessionPart(rawConv, "");
+    convTag =
+      cleanedConv && cleanedConv.length <= 12
+        ? cleanedConv
+        : crypto.createHash("sha256").update(rawConv.trim()).digest("hex").slice(0, 8);
+  }
+  const modelSlug = slugifySessionPart(modelKey, "default").slice(0, 32);
+  const convExtra = convTag ? convTag.length + 1 : 0;
+  const maxRepoLen = Math.max(8, 80 - 6 - modelSlug.length - convExtra); // "auto-" (5) + "-" (1) + optional "-<conv>"
   const repoSlug = slugifySessionPart(repoName, "default").slice(0, maxRepoLen).replace(/[^a-z0-9]+$/g, "") || "default";
-  const candidate = `auto-${repoSlug}-${modelSlug}`.slice(0, 80);
+  const candidate = (convTag ? `auto-${repoSlug}-${convTag}-${modelSlug}` : `auto-${repoSlug}-${modelSlug}`).slice(0, 80);
   if (!candidate.includes("..") && SESSION_ID_RX.test(candidate)) {
     return candidate;
   }
@@ -532,11 +545,13 @@ async function main() {
     existingSession?.attached_files,
     existingSession?.attached_stamps
   );
-  const fileCount = attachEst.fileCount;
+  let fileCount = attachEst.fileCount;
   const attachBytes = attachEst.bytes;
   const wrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
-  let totalBytes = promptBytes + systemBytes + historyBytes + attachBytes + wrapperBytes;
-  let estRequestBytes = totalBytes + 300;
+  // For paid/non-capped models, do not fold existing session history into sync 40KB / effort-downgrade totalBytes
+  // (otherwise Turn 2+ on any explicit session_id gets denied by sync 40KB limit). Keep historyBytes in estRequestBytes for *-free 8KB enforcement.
+  let totalBytes = promptBytes + systemBytes + attachBytes + wrapperBytes;
+  let estRequestBytes = totalBytes + historyBytes + 300;
 
   // Enforce gateway maxRequestBytes (e.g. 8 KB on eide.pro *-free) in BOTH sync and async modes
   const config = loadConfigSafe();
@@ -547,8 +562,11 @@ async function main() {
       Object.keys(config.models)[0]
     : "";
   const entry = modelKey ? config?.models?.[modelKey] : null;
+  if (entry?.maxRequestBytes || modelKey.endsWith("-free")) {
+    totalBytes += historyBytes;
+  }
 
-  // Opt-in auto-session_id injection for prefix-cache reuse across turns
+  // Auto-session_id injection for prefix-cache reuse across turns (default on; set EXTERNAL_MODELS_AUTO_SESSION=0 to disable)
   const parsedAsyncWait = mode === "async" ? parseNumericToken(args.wait_seconds) : null;
   const autoSessionModeOk =
     mode === "sync" || (mode === "async" && (parsedAsyncWait === null || parsedAsyncWait.num !== 0));
@@ -557,26 +575,51 @@ async function main() {
     autoSessionModeOk &&
     !hasExplicitSessionId &&
     args.reset_session !== true &&
-    !modelKey.endsWith("-free") &&
-    !entry?.maxRequestBytes &&
-    !(rawPromptBytes < 2048 && fileCount === 0)
+    !modelKey.toLowerCase().endsWith("-free") &&
+    !String(entry?.model || "").toLowerCase().endsWith("-free") &&
+    !entry?.maxRequestBytes
   ) {
     const autoId = deriveAutoSessionId(args, payload, modelKey);
     const autoSession = loadSessionSafe(autoId);
-    const argSys = typeof args.system === "string" ? args.system : "";
-    const storedSys = typeof autoSession?.system === "string" ? autoSession.system : "";
-    const systemConflicts = Boolean(autoSession && argSys.length > 0 && argSys !== storedSys);
-    if (!systemConflicts) {
-      overwrite.session_id = autoId;
-      if (autoSession) {
-        const autoHistoryBytes = estimateSessionHistoryBytes(autoSession);
-        const updatedMs = Date.parse(autoSession.updatedAt || autoSession.createdAt || "");
-        const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs > AUTO_SESSION_MAX_AGE_MS;
-        if (autoHistoryBytes >= AUTO_SESSION_MAX_HISTORY_BYTES || isStale) {
-          overwrite.reset_session = true;
-        } else {
-          totalBytes += autoHistoryBytes;
-          estRequestBytes += autoHistoryBytes;
+    const updatedMs = autoSession ? Date.parse(autoSession.updatedAt || autoSession.createdAt || "") : NaN;
+    const isStale = Boolean(autoSession && (!Number.isFinite(updatedMs) || Date.now() - updatedMs > AUTO_SESSION_MAX_AGE_MS));
+    const hasWarmSession = Boolean(autoSession && !isStale);
+    const isTinyOneOff = rawPromptBytes < 2048 && fileCount === 0;
+    if (hasWarmSession || !isTinyOneOff) {
+      const argSys = typeof args.system === "string" ? args.system : "";
+      const storedSys = typeof autoSession?.system === "string" ? autoSession.system : "";
+      const systemConflicts = Boolean(autoSession && argSys.length > 0 && argSys !== storedSys);
+      if (!systemConflicts) {
+        overwrite.session_id = autoId;
+        if (autoSession) {
+          const autoHistoryBytes = estimateSessionHistoryBytes(autoSession);
+          const rawCapTokens = Number(entry?.maxPromptTokens || entry?.contextWindow);
+          const modelHistoryCap =
+            Number.isFinite(rawCapTokens) && rawCapTokens > 0
+              ? Math.min(
+                  AUTO_SESSION_MAX_HISTORY_BYTES,
+                  Math.max(4096, Math.floor((rawCapTokens - Math.min(32768, Math.floor(rawCapTokens * 0.2))) * 2))
+                )
+              : AUTO_SESSION_MAX_HISTORY_BYTES;
+          if (autoHistoryBytes >= modelHistoryCap || isStale) {
+            overwrite.reset_session = true;
+            if (!argSys && storedSys) overwrite.system = storedSys;
+          } else {
+            estRequestBytes += autoHistoryBytes;
+            if (fileCount > 0 && Array.isArray(autoSession.attached_files) && autoSession.attached_files.length > 0) {
+              const autoAttachEst = estimateAttachmentBytes(
+                args.file_paths,
+                autoSession.attached_files,
+                autoSession.attached_stamps
+              );
+              const savedAttachBytes = Math.max(0, attachBytes - autoAttachEst.bytes);
+              fileCount = autoAttachEst.fileCount;
+              const newWrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
+              const savedWrapperBytes = Math.max(0, wrapperBytes - newWrapperBytes);
+              totalBytes = Math.max(0, totalBytes - savedAttachBytes - savedWrapperBytes);
+              estRequestBytes = Math.max(0, estRequestBytes - savedAttachBytes - savedWrapperBytes);
+            }
+          }
         }
       }
     }

@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-type Effort = "low" | "medium" | "high" | "xhigh";
+type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 type TabId = "models" | "monitoring" | "chats";
 
 interface ModelConfig {
@@ -149,7 +149,7 @@ let selectedAlias: string | null = null;
 let formInitialized = false;
 let defaultsOpen = false;
 let limitsOpen = true;
-let routingOpen = false;
+let routingOpen = true;
 let confirmDeleteAlias: string | null = null;
 let testStatus: Record<string, { ok?: boolean; text: string; busy?: boolean }> = {};
 let editorFeedback: { alias: string | null; type: "ok" | "err"; text: string } | null = null;
@@ -404,7 +404,7 @@ function renderDefaults() {
           <label>
             <span>Reasoning Effort</span>
             <select id="g-default-effort">
-              ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${e === state.defaultReasoningEffort ? "selected" : ""}>${e}</option>`).join("")}
+              ${(["low", "medium", "high", "xhigh", "max"] as const).map((e) => `<option value="${e}" ${e === state.defaultReasoningEffort ? "selected" : ""}>${e}</option>`).join("")}
             </select>
           </label>
         </div>
@@ -639,7 +639,7 @@ function renderModelForm() {
         <label>
           <span>API Key</span>
           <div class="key-row">
-            <input id="f-apikey" class="mono" type="password" placeholder="sk-..." value="${esc(current.apiKey)}" />
+            <input id="f-apikey" class="mono" type="password" placeholder="${(current as { hasApiKey?: boolean }).hasApiKey || current.apiKey ? "Configured (leave blank to keep)" : "sk-..."}" value="" />
             <button type="button" id="btn-toggle-key" class="btn">Show</button>
           </div>
         </label>
@@ -661,7 +661,7 @@ function renderModelForm() {
               <span>Reasoning Effort</span>
               <select id="f-effort">
                 <option value="" ${!current.defaultReasoningEffort ? "selected" : ""}>inherit (${esc(state.defaultReasoningEffort)})</option>
-                ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${current.defaultReasoningEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+                ${(["low", "medium", "high", "xhigh", "max"] as const).map((e) => `<option value="${e}" ${current.defaultReasoningEffort === e ? "selected" : ""}>${e}</option>`).join("")}
               </select>
             </label>
           </div>
@@ -682,10 +682,22 @@ function renderModelForm() {
         <summary><span class="chevron" aria-hidden="true"></span><span>Routing &amp; Pricing</span></summary>
         <div class="disclosure-body">
           <div class="grid-2">
-            <label>
-              <span>Fallback Model(s)</span>
-              <input id="f-fallback" class="mono" type="text" placeholder="comma-separated aliases" value="${esc(fallbackVal)}" />
-            </label>
+            <div>
+              <label>
+                <span>Fallback Chain (priority order)</span>
+                <input id="f-fallback" class="mono" type="text" placeholder="comma-separated aliases" value="${esc(fallbackVal)}" />
+              </label>
+              <div id="fallback-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;"></div>
+              <div style="display:flex;gap:6px;margin-top:6px;">
+                <select id="f-fallback-add" style="flex:1;">
+                  <option value="">+ Add fallback model...</option>
+                  ${Object.keys(state.models)
+                    .filter((m) => m !== selectedAlias)
+                    .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`)
+                    .join("")}
+                </select>
+              </div>
+            </div>
             <label>
               <span>Pricing (USD / 1M tokens)</span>
               <input id="f-pricing" class="mono" type="text" placeholder="${esc(pricingPlaceholder)}" value="${esc(pricingVal)}" />
@@ -737,6 +749,72 @@ function renderModelForm() {
 
   document.getElementById("f-apikey")?.addEventListener("input", () => {
     apiKeyDirty = true;
+  });
+
+  const fallbackInput = document.getElementById("f-fallback") as HTMLInputElement | null;
+  const fallbackChips = document.getElementById("fallback-chips");
+  const fallbackAdd = document.getElementById("f-fallback-add") as HTMLSelectElement | null;
+
+  const parseFallbacks = () =>
+    (fallbackInput?.value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const renderFallbackChips = () => {
+    if (!fallbackChips || !fallbackInput) return;
+    const list = parseFallbacks();
+    fallbackChips.innerHTML = list
+      .map(
+        (alias, idx) =>
+          `<span class="badge" style="display:inline-flex;align-items:center;gap:4px;padding:3px 7px;">` +
+          `<span class="mono">${esc(alias)}</span>` +
+          (idx > 0
+            ? `<button type="button" class="btn-fb-move" data-idx="${idx}" data-dir="-1" title="Move up" style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;">←</button>`
+            : "") +
+          (idx < list.length - 1
+            ? `<button type="button" class="btn-fb-move" data-idx="${idx}" data-dir="1" title="Move down" style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;">→</button>`
+            : "") +
+          `<button type="button" class="btn-fb-del" data-idx="${idx}" title="Remove" style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;">×</button>` +
+          `</span>`
+      )
+      .join("");
+    fallbackChips.querySelectorAll<HTMLButtonElement>(".btn-fb-move").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.idx);
+        const dir = Number(btn.dataset.dir);
+        const arr = parseFallbacks();
+        const swap = idx + dir;
+        if (swap >= 0 && swap < arr.length) {
+          [arr[idx], arr[swap]] = [arr[swap], arr[idx]];
+          fallbackInput.value = arr.join(", ");
+          renderFallbackChips();
+        }
+      });
+    });
+    fallbackChips.querySelectorAll<HTMLButtonElement>(".btn-fb-del").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.idx);
+        const arr = parseFallbacks();
+        arr.splice(idx, 1);
+        fallbackInput.value = arr.join(", ");
+        renderFallbackChips();
+      });
+    });
+  };
+
+  renderFallbackChips();
+  fallbackInput?.addEventListener("input", renderFallbackChips);
+  fallbackAdd?.addEventListener("change", () => {
+    const val = fallbackAdd.value.trim();
+    if (!val || !fallbackInput) return;
+    const arr = parseFallbacks();
+    if (!arr.includes(val)) {
+      arr.push(val);
+      fallbackInput.value = arr.join(", ");
+      renderFallbackChips();
+    }
+    fallbackAdd.value = "";
   });
 
   document.getElementById("btn-toggle-key")?.addEventListener("click", () => {
@@ -1067,7 +1145,7 @@ function renderChatViewer() {
           <div class="row-inline">
             <select id="c-new-effort" aria-label="Reasoning effort" ${chatSending ? "disabled" : ""}>
               <option value="" ${!chatDraftEffort ? "selected" : ""}>effort: default</option>
-              ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+              ${(["low", "medium", "high", "xhigh", "max"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
             </select>
             ${chatFeedback ? `<span class="editor-status ${chatFeedback.type}">${esc(chatFeedback.text)}</span>` : ""}
           </div>
@@ -1184,7 +1262,7 @@ function renderChatViewer() {
         <div class="row-inline">
           <select id="c-reply-effort" aria-label="Reasoning effort" ${chatSending ? "disabled" : ""}>
             <option value="" ${!chatDraftEffort ? "selected" : ""}>effort: default</option>
-            ${(["low", "medium", "high", "xhigh"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+            ${(["low", "medium", "high", "xhigh", "max"] as const).map((e) => `<option value="${e}" ${chatDraftEffort === e ? "selected" : ""}>${e}</option>`).join("")}
           </select>
           ${chatFeedback ? `<span class="editor-status ${chatFeedback.type}">${esc(chatFeedback.text)}</span>` : ""}
         </div>
@@ -1620,8 +1698,12 @@ async function saveDefaults() {
   }
 }
 
+let savingModelForm = false;
+
 async function saveModelForm(e: Event) {
   e.preventDefault();
+  if (savingModelForm) return;
+  savingModelForm = true;
   const alias = (document.getElementById("f-alias") as HTMLInputElement).value.trim();
   const model = (document.getElementById("f-model") as HTMLInputElement).value.trim() || alias;
   const baseUrl = (document.getElementById("f-baseurl") as HTMLInputElement).value.trim();
@@ -1646,6 +1728,7 @@ async function saveModelForm(e: Event) {
   const isDefault = (document.getElementById("f-default") as HTMLInputElement).checked;
 
   if (!alias || !baseUrl) {
+    savingModelForm = false;
     editorFeedback = { alias: selectedAlias, type: "err", text: "Alias and Base URL are required" };
     updateEditorInlineStatus();
     return;
@@ -1659,8 +1742,8 @@ async function saveModelForm(e: Event) {
         previousAlias: selectedAlias,
         model,
         baseUrl,
-        ...(apiKeyDirty
-          ? { apiKey, clearApiKey: apiKey === "" }
+        ...(apiKeyDirty && apiKey
+          ? { apiKey }
           : !selectedAlias && apiKey
             ? { apiKey }
             : {}),
@@ -1690,6 +1773,8 @@ async function saveModelForm(e: Event) {
   } catch (err) {
     editorFeedback = { alias: selectedAlias, type: "err", text: `Failed to save model: ${String(err)}` };
     updateEditorInlineStatus();
+  } finally {
+    savingModelForm = false;
   }
 }
 

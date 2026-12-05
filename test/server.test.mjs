@@ -117,6 +117,8 @@ describe("external-models MCP server (P1–P5)", () => {
           url: req.url,
           model: parsed.model,
           hasStreamOpts: Boolean(parsed.stream_options),
+          prompt_cache_key: parsed.prompt_cache_key,
+          reasoning_effort: parsed.reasoning_effort,
           stream: parsed.stream,
           max_tokens: parsed.max_tokens,
           messages: parsed.messages || [],
@@ -130,6 +132,12 @@ describe("external-models MCP server (P1–P5)", () => {
         if (parsed.model === "no-stream-opts" && parsed.stream_options) {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: { message: "Unknown field: stream_options" } }));
+          return;
+        }
+        // Simulate prompt_cache_key rejection for strip-and-retry test
+        if (parsed.prompt_cache_key && promptText.includes("__REJECT_CACHE_KEY__")) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Unknown field: prompt_cache_key" } }));
           return;
         }
 
@@ -374,6 +382,12 @@ describe("external-models MCP server (P1–P5)", () => {
             res.end(JSON.stringify({ error: { message: "max_tokens=1 rejected by provider" } }));
             return;
           }
+          if (parsed.model === "keepalive-429-model" && promptText === "." && attemptNum === 1) {
+            res.writeHead(429, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "Rate limited" } }));
+            return;
+          }
+          const kaCached = parsed.model === "keepalive-uncached-model" ? 0 : 1400;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
@@ -382,7 +396,7 @@ describe("external-models MCP server (P1–P5)", () => {
               usage: {
                 prompt_tokens: 1500,
                 completion_tokens: 1,
-                prompt_tokens_details: { cached_tokens: 1400 },
+                prompt_tokens_details: { cached_tokens: kaCached },
               },
             })
           );
@@ -416,6 +430,7 @@ describe("external-models MCP server (P1–P5)", () => {
           apiKey: "test-key-sol",
           model: "gpt-6.2-sol",
           contextWindow: 1000000,
+          promptCacheKey: true,
           fallbackModel: "gpt-6.2-sol-free",
           pricing: {
             input: 2,
@@ -1197,7 +1212,7 @@ describe("external-models MCP server (P1–P5)", () => {
     assert.equal(hits401.filter((h) => h.model === "p8-chain-2").length, 0);
     assert.equal(hits401.filter((h) => h.model === "p8-alt-prov").length, 1);
 
-    // 3c. HTTP 403 when only fallback shares dead provider skips fallback and surfaces 403 error
+    // 3c. HTTP 403 marks ONLY the specific model dead (model-scoped), so a same-gateway fallback sibling IS tried and succeeds
     await client.callTool("app_save_model", {
       alias: "p8-dead-only-fb",
       baseUrl,
@@ -1217,11 +1232,11 @@ describe("external-models MCP server (P1–P5)", () => {
       model: "p8-dead-only",
       prompt: "__FORCE_403__ test",
     });
-    assert.equal(res403.result.isError, true);
-    assert.match(res403.result.content[0].text, /Gateway HTTP 403/);
+    assert.ok(!res403.result.isError, `Expected model-scoped 403 fallback to p8-dead-only-fb, got: ${res403.result.content[0].text}`);
+    assert.match(res403.result.content[0].text, /\[Fallback: p8-dead-only: Gateway HTTP 403:.*used p8-dead-only-fb\]/);
     const hits403 = mockHits.slice(hitsBefore403);
     assert.equal(hits403.filter((h) => h.model === "p8-dead-only").length, 1);
-    assert.equal(hits403.filter((h) => h.model === "p8-dead-only-fb").length, 0);
+    assert.equal(hits403.filter((h) => h.model === "p8-dead-only-fb").length, 1);
 
     // 3d. Same baseUrl with DIFFERENT apiKey is NOT skipped after 402
     await client.callTool("app_save_model", {
@@ -1533,8 +1548,8 @@ describe("external-models MCP server (P1–P5)", () => {
       fallbackModel: ["neon-403-sibling", "savant-fallback"],
     });
 
-    // 1. 403 ET-4105 on Turn 1 falls back via deadProviders to savant-fallback;
-    //    session persists model="savant-fallback" and clean assistant text (no [Fallback: ...] banner).
+    // 1. 403 ET-4105 on Turn 1 is model-scoped (does not poison whole gateway), falls back to neon-403-sibling;
+    //    Turn-1 session persists model="neon-403-sibling" and clean assistant text (no [Fallback: ...] banner).
     const hitsBefore403 = mockHits.length;
     const t1 = await client.callTool("ask_external_model", {
       session_id: "p10-fallback",
@@ -1544,19 +1559,19 @@ describe("external-models MCP server (P1–P5)", () => {
       prompt: "__FORCE_403_ET4105__ check app.ts",
     });
     assert.ok(!t1.result.isError, t1.result.content[0].text);
-    assert.match(t1.result.content[0].text, /\[Fallback: neon-403-primary:.*403.*used savant-fallback\]/);
+    assert.match(t1.result.content[0].text, /\[Fallback: neon-403-primary:.*403.*used neon-403-sibling\]/);
     const hitsT1 = mockHits.slice(hitsBefore403).map((h) => h.model);
-    assert.deepEqual(hitsT1, ["neon-403-primary", "savant-fallback"], "Same-provider sibling must be skipped via deadProviders");
+    assert.deepEqual(hitsT1, ["neon-403-primary", "neon-403-sibling"], "Model-scoped 403 must try same-gateway sibling");
 
     const diskPath = path.join(sessionsDir, "p10-fallback.json");
     const disk1 = JSON.parse(await fsp.readFile(diskPath, "utf8"));
-    assert.equal(disk1.model, "savant-fallback", "Session must persist actual succeeded fallback model");
+    assert.equal(disk1.model, "neon-403-sibling", "Session must persist actual succeeded fallback model on Turn 1");
     assert.equal(disk1.messages.length, 2);
     assert.equal(disk1.messages[1].content, "OK");
     assert.doesNotMatch(disk1.messages[1].content, /\[Fallback:/);
     assert.equal(disk1.cachedTokens, 2000);
 
-    // 2. Turn 2 omits model -> hits savant-fallback directly (0 wasted 403 calls!),
+    // 2. Turn 2 omits model -> hits neon-403-sibling directly (0 wasted 403 calls!),
     //    extracts Gemini usageMetadata.cachedContentTokenCount, and skips sub-range app.ts:1-1 covered by app.ts:1-2.
     const hitsBeforeT2 = mockHits.length;
     const t2 = await client.callTool("ask_external_model", {
@@ -1566,8 +1581,8 @@ describe("external-models MCP server (P1–P5)", () => {
     });
     assert.ok(!t2.result.isError, t2.result.content[0].text);
     const hitsT2 = mockHits.slice(hitsBeforeT2);
-    assert.equal(hitsT2.length, 1, "Turn 2 must go straight to savant-fallback without re-hitting 403 primary");
-    assert.equal(hitsT2[0].model, "savant-fallback");
+    assert.equal(hitsT2.length, 1, "Turn 2 must go straight to neon-403-sibling without re-hitting 403 primary");
+    assert.equal(hitsT2[0].model, "neon-403-sibling");
     assert.equal(hitsT2[0].messages.length, 4);
     assert.doesNotMatch(hitsT2[0].messages[3].content, /export const x = 42/, "Sub-range app.ts:1-1 covered by 1-2 must be skipped");
     const disk2 = JSON.parse(await fsp.readFile(diskPath, "utf8"));
@@ -1603,7 +1618,7 @@ describe("external-models MCP server (P1–P5)", () => {
     assert.equal(tFail.result.isError, true);
     const diskAfterFail = JSON.parse(await fsp.readFile(diskPath, "utf8"));
     assert.equal(diskAfterFail.messages.length, 6);
-    assert.equal(diskAfterFail.model, "savant-fallback");
+    assert.equal(diskAfterFail.model, "neon-403-sibling");
     assert.equal(diskAfterFail.system, "Strict reviewer");
 
     // Cleanup
@@ -2187,6 +2202,8 @@ describe("external-models MCP server (P1–P5)", () => {
       const kaHits = mockHits.slice(hitsBefore).filter((h) => h.model === "ka-ok" && h.stream === false);
       assert.equal(kaHits.length, 2, "Must stop after KEEPALIVE_MAX_PINGS=2");
       assert.equal(kaHits[0].max_tokens, 1);
+      assert.equal(kaHits[0].reasoning_effort, "low");
+      assert.equal(kaHits[0].prompt_cache_key, undefined, "prompt_cache_key must be opt-in (entry.promptCacheKey === true)");
       assert.equal(kaHits[0].messages[kaHits[0].messages.length - 1].content, ".");
 
       // Verify session messages and updatedAt were NOT mutated by keepalive pings
@@ -2256,6 +2273,207 @@ describe("external-models MCP server (P1–P5)", () => {
     } finally {
       await kaClient.close();
       await fsp.rm(kaTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("P15: File-first canonical layout, prompt_cache_key + 400 strip-retry, chatSessionId/turnIndex/gateway/fallbackFrom telemetry, and keepalive 429 cooldown", async () => {
+    const appPath = path.join(fixturesDir, "src", "app.ts");
+    const utilPath = path.join(fixturesDir, "src", "util.ts");
+    await fsp.writeFile(utilPath, "export const helper = () => 'hi';\n");
+
+    // 1. File-first canonical ordering: no [Task Overview], files sorted canonically regardless of input order, [Task Instructions] LAST
+    const hitsBeforeOrd = mockHits.length;
+    const ordA = await client.callTool("ask_external_model", {
+      model: "gpt-6.2-sol",
+      file_paths: [utilPath, appPath],
+      prompt: "First shard instructions",
+    });
+    assert.ok(!ordA.result.isError, ordA.result.content[0].text);
+    const ordB = await client.callTool("ask_external_model", {
+      model: "gpt-6.2-sol",
+      file_paths: [appPath, utilPath],
+      prompt: "Second shard instructions",
+    });
+    assert.ok(!ordB.result.isError, ordB.result.content[0].text);
+
+    const ordHits = mockHits.slice(hitsBeforeOrd);
+    assert.equal(ordHits.length, 2);
+    const msgA = ordHits[0].messages[0].content;
+    const msgB = ordHits[1].messages[0].content;
+    assert.doesNotMatch(msgA, /\[Task Overview\]/, "Leading [Task Overview] must be removed");
+    assert.ok(msgA.startsWith("=== FILE:"), "File blocks must come FIRST");
+    const idxAppA = msgA.indexOf("app.ts");
+    const idxUtilA = msgA.indexOf("util.ts");
+    const idxInstrA = msgA.indexOf("[Task Instructions]\nFirst shard instructions");
+    assert.ok(idxAppA >= 0 && idxUtilA > idxAppA, "Files must be sorted canonically (app.ts before util.ts)");
+    assert.ok(idxInstrA > idxUtilA, "[Task Instructions] must come LAST");
+    const prefixA = msgA.slice(0, msgA.indexOf("\n\n[Task Instructions]\n"));
+    const prefixB = msgB.slice(0, msgB.indexOf("\n\n[Task Instructions]\n"));
+    assert.equal(prefixA, prefixB, "Parallel shards with reversed file_paths must share identical Turn-1 file prefix");
+    assert.ok(ordHits[0].prompt_cache_key?.startsWith("pfx-"), "Opt-in promptCacheKey model with files should emit static prefix prompt_cache_key");
+    assert.equal(ordHits[0].prompt_cache_key, ordHits[1].prompt_cache_key, "Identical file prefixes must produce identical prompt_cache_key");
+
+    // 1b. Sibling sessions with DIFFERENT session_ids on the same files STILL share the same pfx- prompt_cache_key
+    const hitsBeforeSib = mockHits.length;
+    await client.callTool("ask_external_model", {
+      session_id: "p15-sib-a",
+      model: "gpt-6.2-sol",
+      file_paths: [appPath, utilPath],
+      prompt: "Sibling A question",
+    });
+    await client.callTool("ask_external_model", {
+      session_id: "p15-sib-b",
+      model: "gpt-6.2-sol",
+      file_paths: [utilPath, appPath],
+      prompt: "Sibling B question",
+    });
+    const sibHits = mockHits.slice(hitsBeforeSib);
+    assert.equal(sibHits.length, 2);
+    assert.equal(sibHits[0].prompt_cache_key, sibHits[1].prompt_cache_key, "Sibling sessions on same files must share pfx- key");
+    assert.equal(sibHits[0].prompt_cache_key, ordHits[0].prompt_cache_key);
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p15-sib-a" });
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p15-sib-b" });
+
+    // 2. prompt_cache_key 400 strip-and-retry + memoization per providerKey
+    const hitsBeforeStrip = mockHits.length;
+    const stripRes = await client.callTool("ask_external_model", {
+      session_id: "p15-strip-key",
+      model: "gpt-6.2-sol",
+      prompt: "__REJECT_CACHE_KEY__ retry without prompt_cache_key",
+    });
+    assert.ok(!stripRes.result.isError, stripRes.result.content[0].text);
+    const stripHits = mockHits.slice(hitsBeforeStrip);
+    assert.equal(stripHits.length, 2);
+    assert.equal(stripHits[0].prompt_cache_key, "p15-strip-key");
+    assert.equal(stripHits[1].prompt_cache_key, undefined);
+    // Second call to same provider must skip prompt_cache_key immediately (memoized, 1 hit)
+    const hitsBeforeMemo = mockHits.length;
+    const memoRes = await client.callTool("ask_external_model", {
+      session_id: "p15-strip-key",
+      model: "gpt-6.2-sol",
+      prompt: "__REJECT_CACHE_KEY__ memoized second call",
+    });
+    assert.ok(!memoRes.result.isError, memoRes.result.content[0].text);
+    const memoHits = mockHits.slice(hitsBeforeMemo);
+    assert.equal(memoHits.length, 1, "Rejected providerKey must be memoized so no wasted 400 round-trip");
+    assert.equal(memoHits[0].prompt_cache_key, undefined);
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p15-strip-key" });
+
+    // 3. Telemetry in usage.jsonl & persistJob: chatSessionId, turnIndex, gateway, fallbackFrom
+    const telSession = "p15-telemetry";
+    const t1 = await client.callTool("start_external_task", {
+      session_id: telSession,
+      model: "p8-dead-only",
+      prompt: "__FORCE_403__ telemetry turn 1",
+      wait_seconds: 10,
+    });
+    assert.ok(!t1.result.isError, t1.result.content[0].text);
+    const t2 = await client.callTool("ask_external_model", {
+      session_id: telSession,
+      prompt: "telemetry turn 2",
+    });
+    assert.ok(!t2.result.isError, t2.result.content[0].text);
+
+    const usageRes = await client.callTool("app_get_usage", { limit: 20 });
+    const telRecs = usageRes.result.structuredContent.recent.filter((r) => r.chatSessionId === telSession);
+    assert.equal(telRecs.length, 2);
+    const rec1 = telRecs.find((r) => r.turnIndex === 1);
+    const rec2 = telRecs.find((r) => r.turnIndex === 2);
+    assert.ok(rec1 && rec2, "Expected turnIndex 1 and 2 records with chatSessionId");
+    assert.equal(rec1.fallbackFrom, "p8-dead-only");
+    assert.equal(rec1.gateway, `127.0.0.1:${mockPort}`);
+    assert.equal(rec2.fallbackFrom, null);
+    assert.equal(rec2.gateway, `127.0.0.1:${mockPort}`);
+
+    // Verify persisted job JSON carries chatSessionId, turnIndex, gateway, fallbackFrom
+    const jobFiles = (await fsp.readdir(jobsDir)).filter((f) => f.endsWith(".json"));
+    let matchedJob = null;
+    for (const jf of jobFiles) {
+      const parsedJob = JSON.parse(await fsp.readFile(path.join(jobsDir, jf), "utf8"));
+      if (parsedJob.chatSessionId === telSession) {
+        matchedJob = parsedJob;
+        break;
+      }
+    }
+    assert.ok(matchedJob, "Persisted job JSON must record chatSessionId");
+    assert.equal(matchedJob.turnIndex, 1);
+    assert.equal(matchedJob.gateway, `127.0.0.1:${mockPort}`);
+    assert.equal(matchedJob.fallbackFrom, "p8-dead-only");
+    await client.callTool("manage_external_session", { action: "delete", session_id: telSession });
+
+    // 4. Keepalive 429 cooldown backoff (does NOT permanently mark keepaliveDead; retries after cooldown)
+    const ka429Tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-models-ka429-"));
+    const ka429Config = path.join(ka429Tmp, "gateways.json");
+    const ka429Usage = path.join(ka429Tmp, "usage.jsonl");
+    const ka429Sessions = path.join(ka429Tmp, "sessions");
+    await fsp.writeFile(
+      ka429Config,
+      JSON.stringify({
+        defaultModel: "ka-429",
+        defaultMaxTokens: 128000,
+        models: {
+          "ka-429": {
+            baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+            apiKey: "ka-key-429",
+            model: "keepalive-429-model",
+            contextWindow: 128000,
+            keepWarm: true,
+          },
+          "ka-uncached": {
+            baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+            apiKey: "ka-key-uncached",
+            model: "keepalive-uncached-model",
+            contextWindow: 128000,
+            keepWarm: true,
+          },
+        },
+      })
+    );
+    const ka429Client = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: ka429Config,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: ka429Usage,
+      EXTERNAL_MODELS_SESSIONS_DIR: ka429Sessions,
+      EXTERNAL_MODELS_KEEPALIVE_INTERVAL_MS: "100",
+      EXTERNAL_MODELS_KEEPALIVE_MAX_PINGS: "3",
+    });
+    try {
+      const hitsBefore429 = mockHits.length;
+      const r1 = await ka429Client.callTool("ask_external_model", {
+        session_id: "ka-429-sess",
+        model: "ka-429",
+        prompt: "Large keepalive context block for 429 cooldown test. ".repeat(90),
+      });
+      assert.ok(!r1.result.isError, r1.result.content[0].text);
+      const deadline = Date.now() + 3000;
+      let ka429Hits = [];
+      while (Date.now() < deadline) {
+        ka429Hits = mockHits
+          .slice(hitsBefore429)
+          .filter((h) => h.model === "keepalive-429-model" && h.stream === false);
+        if (ka429Hits.length >= 2) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(ka429Hits.length >= 2, `Expected 429 to back off and retry keepalive ping, got ${ka429Hits.length}`);
+      assert.equal(ka429Hits[0].reasoning_effort, "low");
+
+      // 5. Keepalive self-disables when cachedTokens < 50% of promptTokens (only 1 ping fires despite MAX_PINGS=3)
+      const hitsBeforeUncached = mockHits.length;
+      const rUncached = await ka429Client.callTool("ask_external_model", {
+        session_id: "ka-uncached-sess",
+        model: "ka-uncached",
+        prompt: "Large keepalive context block for uncached self-disable test. ".repeat(90),
+      });
+      assert.ok(!rUncached.result.isError, rUncached.result.content[0].text);
+      await new Promise((r) => setTimeout(r, 450));
+      const uncachedHits = mockHits
+        .slice(hitsBeforeUncached)
+        .filter((h) => h.model === "keepalive-uncached-model" && h.stream === false);
+      assert.equal(uncachedHits.length, 1, "Uncached keepalive ping (<50% cached) must self-disable remaining pings");
+    } finally {
+      await ka429Client.close();
+      await fsp.rm(ka429Tmp, { recursive: true, force: true });
     }
   });
 });
