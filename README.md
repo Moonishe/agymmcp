@@ -4,7 +4,7 @@ Connect any OpenAI-compatible AI gateway (SubQ, Hexide.fun, EIDE Pro, OpenRouter
 
 ## Features
 
-- **Adaptive Async Jobs (`start_external_task`)**: Streams via SSE to avoid HTTP header/MCP timeouts, blocks server-side up to `wait_seconds` (default `95s`), returns results inline if fast, or hands back a `job_id` for `get_external_task` long-polling (`wait_seconds: 0` for instant parallel fan-out).
+- **Adaptive Async Jobs (`start_external_task`)**: Streams via SSE to avoid HTTP header/MCP timeouts, blocks server-side up to `wait_seconds` (default `135s`), returns results inline if fast, or hands back a `job_id` for `get_external_task` long-polling (`wait_seconds: 0` for instant parallel fan-out).
 - **Token & USD Cost Accounting**: Requests `stream_options: { include_usage: true }` (with automatic 400/422 retry fallback), tracks cached & reasoning tokens, supports long-context pricing tiers (e.g. `>272K`, `>200K`), appends a concise usage footer, and persists history to `usage.jsonl`.
 - **Automatic Spill-to-File (`> 10 KB`)**: Long responses (>10 KB UTF-8 by default) are automatically saved as `.md` files in `plugin_data/external-models/outputs/` (with 7-day / 500-file auto-pruning) and returned as a concise outline + head/tail preview + file path. Multi-job responses remain valid JSON (`spilled: true`, `output_path`). Pass `inline: true` to force inline return.
 - **Pre-Flight Estimation, `dry_run`, & Smart File Filtering**:
@@ -39,7 +39,7 @@ Connect any OpenAI-compatible AI gateway (SubQ, Hexide.fun, EIDE Pro, OpenRouter
 | Tool | Purpose |
 | :--- | :--- |
 | `ask_external_model` | Synchronous query (165s deadline). Best for quick prompts `< 8 KB`. Supports `file_paths`, `dry_run`, `inline`. |
-| `start_external_task` | Adaptive SSE background task (`wait_seconds` default `95`, `0` for parallel fan-out). Returns result inline if completed in time. Supports `file_paths`, `dry_run`, `inline`. |
+| `start_external_task` | Adaptive SSE background task (`wait_seconds` default `135`, `0` for parallel fan-out). Returns result inline if completed in time. Supports `file_paths`, `dry_run`, `inline`. |
 | `get_external_task` | Check or server-side long-poll (`wait_seconds: 0..150`) one (`job_id`) or many (`job_ids`) tasks (`mode: "all" \| "any"`). |
 | `wait_external_tasks` | Multi-job server-side wait (`job_ids`, `timeout_ms`, `wait_for`). |
 | `list_external_models` | List configured aliases, endpoints, context windows, byte/prompt limits, pricing, and key status. |
@@ -58,6 +58,26 @@ See [`dist/gateways.example.json`](dist/gateways.example.json) for a full annota
 - `fallbackModel`: Optional alias or ordered array of aliases (e.g. `"gpt-6.2-sol-free"` or `["gpt-6.2-sol-free", "gemini-4-neon", "subq-savant-1.4"]`) to try on failure (automatically skipped if payload exceeds fallback's limits; cycle-safe).
 - `pricing`: Structured object `{ input, cachedInput, output, tiers: [{ above, input, cachedInput, output }] }` or shorthand string `"2/0.10/10; >272K: 4/0.20/15"` (USD per 1M tokens, or `"free"`).
 - `streamUsage`: Set `false` to opt out of `stream_options: { include_usage: true }`.
+
+### API protocol
+
+Choose **Responses** for models whose gateway provides `/v1/responses`. The plugin sends the conversation, reasoning effort and output budget using the native Responses schema and reads usage from the terminal event. Choose **Chat Completions** for `/v1/chat/completions`. Gateway client restrictions still apply.
+
+### Additional keys for one gateway
+
+In **Models & Gateways**, select a saved model and open **Shared Gateway Keys**. The keys apply to models with the same exact base URL. New sessions prefer the model's API key, then try the saved gateway keys in order after HTTP 401. An existing session prefers its last successful key. Rate limits keep the current credential. The panel only returns masked key records.
+
+You can also configure `gatewayCredentials` in the local `dist/gateways.json`:
+
+```json
+{
+  "gatewayCredentials": {
+    "https://eide.pro/v1": ["YOUR_EIDE_BACKUP_API_KEY"]
+  }
+}
+```
+
+The cache monitor distinguishes missing metrics, explicit misses and hits. Background keepalive has a separate usage bucket and a default estimated input limit of 64,000 tokens per idle period (`EXTERNAL_MODELS_KEEPALIVE_MAX_INPUT_TOKENS`), in addition to the ping limit.
 
 ### Environment Overrides
 

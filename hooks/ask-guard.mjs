@@ -19,6 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isSensitiveAttachment, repositoryRoot } from "../dist/attachment-policy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH =
@@ -38,8 +39,6 @@ const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const AUTO_SESSION_ENABLED = !["0", "false", "off", "no"].includes(
   (process.env.EXTERNAL_MODELS_AUTO_SESSION || "1").trim().toLowerCase()
 );
-const AUTO_SESSION_MAX_HISTORY_BYTES = 2_048_000;
-const AUTO_SESSION_MAX_AGE_MS = 20 * 60 * 1000;
 const FAIL_OPEN = JSON.stringify({ decision: "allow" });
 const DENY_REASON =
   "Use start_external_task (adaptive wait_seconds: 135; call get_external_task only if status is running)";
@@ -66,6 +65,7 @@ const BINARY_EXTS = new Set([
 const mode = process.argv[2] || "sync";
 
 function isIgnoredFile(lowerName, isFromWalk) {
+  if (isSensitiveAttachment(lowerName)) return true;
   if (IGNORED_FILES.has(lowerName)) return true;
   if (BINARY_EXTS.has(path.extname(lowerName))) return true;
   if (isFromWalk && IGNORED_FILE_SUFFIXES.some((sfx) => lowerName.endsWith(sfx))) return true;
@@ -174,7 +174,7 @@ function estimateDirBytes(
       if (ent.isSymbolicLink()) continue;
       const lower = ent.name.toLowerCase();
       if (ent.isDirectory()) {
-        if (!IGNORED_DIRS.has(lower)) stack.push(path.join(dir, ent.name));
+        if (!IGNORED_DIRS.has(lower) && !isSensitiveAttachment(path.join(dir, ent.name))) stack.push(path.join(dir, ent.name));
       } else if (ent.isFile()) {
         if (isIgnoredFile(lower, true)) continue;
         const fullPath = path.join(dir, ent.name);
@@ -309,33 +309,6 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
   return { bytes, fileCount };
 }
 
-function findGitRootDir(startPath) {
-  if (!startPath || typeof startPath !== "string") return null;
-  let dir;
-  try {
-    const abs = path.resolve(startPath);
-    try {
-      const st = fs.statSync(abs);
-      dir = st.isDirectory() ? abs : path.dirname(abs);
-    } catch {
-      dir = path.dirname(abs);
-    }
-  } catch {
-    return null;
-  }
-  let prev = "";
-  while (dir && dir !== prev) {
-    try {
-      if (fs.existsSync(path.join(dir, ".git"))) return dir;
-    } catch {
-      // ignore fs errors
-    }
-    prev = dir;
-    dir = path.dirname(dir);
-  }
-  return null;
-}
-
 function slugifySessionPart(raw, fallback) {
   const cleaned = String(raw || "")
     .trim()
@@ -346,39 +319,29 @@ function slugifySessionPart(raw, fallback) {
   return cleaned || fallback;
 }
 
-function deriveAutoSessionId(args, payload, modelKey) {
-  let repoName = "";
-  const firstSpec = Array.isArray(args.file_paths) ? String(args.file_paths[0] || "").trim() : "";
-  if (firstSpec) {
-    const rm = /^(.+):(\d+)-(\d+)$/.exec(firstSpec);
-    const rawPath = rm ? rm[1] : firstSpec;
-    const candidatePath = /[*?[\]{}]/.test(rawPath) ? splitGlobRoot(rawPath).root : rawPath;
-    const gitRoot = findGitRootDir(candidatePath);
-    if (gitRoot) repoName = path.basename(gitRoot);
+function deriveAutoSessionId(payload) {
+  const conversation = payload?.conversation_id || payload?.conversationId || payload?.session_id ||
+    payload?.transcriptPath || payload?.transcript_path || "";
+  if (typeof conversation !== "string" || !conversation.trim()) return null;
+
+  const workspace = payload?.workspacePaths?.[0] || payload?.workspace_paths?.[0] || payload?.cwd;
+  let root = "";
+  if (typeof workspace === "string" && workspace.trim()) {
+    const directory = path.resolve(workspace.trim());
+    root = repositoryRoot(directory) || directory;
   }
-  if (!repoName && typeof payload?.cwd === "string" && payload.cwd.trim()) {
-    const cwdAbs = path.resolve(payload.cwd.trim());
-    const gitRoot = findGitRootDir(cwdAbs);
-    repoName = path.basename(gitRoot || cwdAbs);
+  let canonical = root;
+  if (root) {
+    try {
+      canonical = fs.realpathSync(root);
+    } catch {
+      // The supplied absolute workspace remains stable if it no longer exists.
+    }
   }
-  const rawConv = payload?.conversation_id || payload?.conversationId || payload?.session_id || "";
-  let convTag = "";
-  if (typeof rawConv === "string" && rawConv.trim()) {
-    const cleanedConv = slugifySessionPart(rawConv, "");
-    convTag =
-      cleanedConv && cleanedConv.length <= 12
-        ? cleanedConv
-        : crypto.createHash("sha256").update(rawConv.trim()).digest("hex").slice(0, 8);
-  }
-  const modelSlug = slugifySessionPart(modelKey, "default").slice(0, 32);
-  const convExtra = convTag ? convTag.length + 1 : 0;
-  const maxRepoLen = Math.max(8, 80 - 6 - modelSlug.length - convExtra); // "auto-" (5) + "-" (1) + optional "-<conv>"
-  const repoSlug = slugifySessionPart(repoName, "default").slice(0, maxRepoLen).replace(/[^a-z0-9]+$/g, "") || "default";
-  const candidate = (convTag ? `auto-${repoSlug}-${convTag}-${modelSlug}` : `auto-${repoSlug}-${modelSlug}`).slice(0, 80);
-  if (!candidate.includes("..") && SESSION_ID_RX.test(candidate)) {
-    return candidate;
-  }
-  return "auto-default-default";
+  if (process.platform === "win32") canonical = canonical.toLowerCase();
+  const scope = crypto.createHash("sha256").update(JSON.stringify([canonical, conversation.trim()])).digest("hex").slice(0, 20);
+  const repo = slugifySessionPart(path.basename(root), "workspace").slice(0, 20).replace(/[^a-z0-9]+$/g, "");
+  return `auto-${repo || "workspace"}-${scope}-chat`;
 }
 
 function parseNumericToken(val) {
@@ -520,12 +483,7 @@ async function main() {
     return;
   }
 
-  // Always let dry_run pre-flight inspections execute unmodified
-  if (args.dry_run === true) {
-    process.stdout.write(FAIL_OPEN);
-    return;
-  }
-
+  const dryRun = args.dry_run === true;
   const overwrite = {};
   const effort = typeof args.reasoning_effort === "string" ? args.reasoning_effort.trim().toLowerCase() : "";
   const hasExplicitSessionId =
@@ -579,50 +537,37 @@ async function main() {
     !String(entry?.model || "").toLowerCase().endsWith("-free") &&
     !entry?.maxRequestBytes
   ) {
-    const autoId = deriveAutoSessionId(args, payload, modelKey);
-    const autoSession = loadSessionSafe(autoId);
-    const updatedMs = autoSession ? Date.parse(autoSession.updatedAt || autoSession.createdAt || "") : NaN;
-    const isStale = Boolean(autoSession && (!Number.isFinite(updatedMs) || Date.now() - updatedMs > AUTO_SESSION_MAX_AGE_MS));
-    const hasWarmSession = Boolean(autoSession && !isStale);
+    const autoId = deriveAutoSessionId(payload);
+    const autoSession = autoId ? loadSessionSafe(autoId) : null;
     const isTinyOneOff = rawPromptBytes < 2048 && fileCount === 0;
-    if (hasWarmSession || !isTinyOneOff) {
+    if (autoId && (autoSession || !isTinyOneOff)) {
       const argSys = typeof args.system === "string" ? args.system : "";
       const storedSys = typeof autoSession?.system === "string" ? autoSession.system : "";
       const systemConflicts = Boolean(autoSession && argSys.length > 0 && argSys !== storedSys);
       if (!systemConflicts) {
         overwrite.session_id = autoId;
         if (autoSession) {
-          const autoHistoryBytes = estimateSessionHistoryBytes(autoSession);
-          const rawCapTokens = Number(entry?.maxPromptTokens || entry?.contextWindow);
-          const modelHistoryCap =
-            Number.isFinite(rawCapTokens) && rawCapTokens > 0
-              ? Math.min(
-                  AUTO_SESSION_MAX_HISTORY_BYTES,
-                  Math.max(4096, Math.floor((rawCapTokens - Math.min(32768, Math.floor(rawCapTokens * 0.2))) * 2))
-                )
-              : AUTO_SESSION_MAX_HISTORY_BYTES;
-          if (autoHistoryBytes >= modelHistoryCap || isStale) {
-            overwrite.reset_session = true;
-            if (!argSys && storedSys) overwrite.system = storedSys;
-          } else {
-            estRequestBytes += autoHistoryBytes;
-            if (fileCount > 0 && Array.isArray(autoSession.attached_files) && autoSession.attached_files.length > 0) {
-              const autoAttachEst = estimateAttachmentBytes(
-                args.file_paths,
-                autoSession.attached_files,
-                autoSession.attached_stamps
-              );
-              const savedAttachBytes = Math.max(0, attachBytes - autoAttachEst.bytes);
-              fileCount = autoAttachEst.fileCount;
-              const newWrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
-              const savedWrapperBytes = Math.max(0, wrapperBytes - newWrapperBytes);
-              totalBytes = Math.max(0, totalBytes - savedAttachBytes - savedWrapperBytes);
-              estRequestBytes = Math.max(0, estRequestBytes - savedAttachBytes - savedWrapperBytes);
-            }
+          estRequestBytes += estimateSessionHistoryBytes(autoSession);
+          if (fileCount > 0 && Array.isArray(autoSession.attached_files) && autoSession.attached_files.length > 0) {
+            const autoAttachEst = estimateAttachmentBytes(
+              args.file_paths,
+              autoSession.attached_files,
+              autoSession.attached_stamps
+            );
+            const savedAttachBytes = Math.max(0, attachBytes - autoAttachEst.bytes);
+            fileCount = autoAttachEst.fileCount;
+            const newWrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
+            const savedWrapperBytes = Math.max(0, wrapperBytes - newWrapperBytes);
+            totalBytes = Math.max(0, totalBytes - savedAttachBytes - savedWrapperBytes);
+            estRequestBytes = Math.max(0, estRequestBytes - savedAttachBytes - savedWrapperBytes);
           }
         }
       }
     }
+  }
+  if (dryRun) {
+    process.stdout.write(Object.keys(overwrite).length ? JSON.stringify({ decision: "allow", overwrite }) : FAIL_OPEN);
+    return;
   }
   if (entry?.maxRequestBytes && estRequestBytes > entry.maxRequestBytes) {
     const paidBase = modelKey.endsWith("-free") ? modelKey.slice(0, -5) : "";

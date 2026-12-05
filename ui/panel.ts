@@ -9,9 +9,10 @@ type TabId = "models" | "monitoring" | "chats";
 
 interface ModelConfig {
   baseUrl: string;
-  apiKey: string;
+  apiKey?: string;
+  hasApiKey?: boolean;
   model: string;
-  apiType?: string;
+  apiType?: "chat_completions" | "responses";
   contextWindow?: number | null;
   defaultMaxTokens?: number | null;
   defaultReasoningEffort?: Effort | "";
@@ -19,7 +20,15 @@ interface ModelConfig {
   description?: string;
   maxRequestBytes?: number | null;
   maxPromptTokens?: number | null;
+  promptCacheKey?: boolean;
+  keepWarm?: boolean;
+  streamUsage?: boolean;
   pricing?: unknown;
+}
+
+interface GatewayCredentialChange {
+  addKeys?: string[];
+  removeIds?: string[];
 }
 
 interface GatewaysConfig {
@@ -27,6 +36,7 @@ interface GatewaysConfig {
   defaultMaxTokens: number;
   defaultReasoningEffort: Effort;
   models: Record<string, ModelConfig>;
+  gatewayCredentials?: Record<string, { keys: { id: string }[] }>;
   _pricing?: Record<string, { text: string; source: "config" | "description" | null }>;
 }
 
@@ -39,6 +49,9 @@ interface UsageBucket {
   costUsd: number;
   unpriced: number;
   missingUsage?: number;
+  cachePromptTokens?: number;
+  cacheHitTokens?: number;
+  cacheUnknown?: number;
 }
 
 interface UsageRecord {
@@ -49,7 +62,10 @@ interface UsageRecord {
   upstreamModel?: string;
   hasUsage?: boolean;
   promptTokens?: number;
+  inputTokensKnown?: boolean;
   cachedTokens?: number;
+  cacheStatus?: "hit" | "miss" | "unknown";
+  cacheEligible?: boolean | null;
   completionTokens?: number;
   reasoningTokens?: number;
   costUsd?: number | null;
@@ -65,6 +81,7 @@ interface UsageData {
     last7d: UsageBucket;
     all: UsageBucket;
     byModelToday: Record<string, UsageBucket>;
+    keepalive?: UsageBucket;
   };
   recent: UsageRecord[];
   sessionStartedAt?: string;
@@ -150,6 +167,11 @@ let formInitialized = false;
 let defaultsOpen = false;
 let limitsOpen = true;
 let routingOpen = true;
+let cacheOpen = false;
+let gatewayCredentialsOpen = false;
+let gatewayCredentialsUpdating = false;
+let gatewayCredentialsRevision = 0;
+let gatewayFeedback: { baseUrl: string; type: "ok" | "err"; text: string } | null = null;
 let confirmDeleteAlias: string | null = null;
 let testStatus: Record<string, { ok?: boolean; text: string; busy?: boolean }> = {};
 let editorFeedback: { alias: string | null; type: "ok" | "err"; text: string } | null = null;
@@ -573,6 +595,93 @@ function renderEditorHeaderActions() {
   });
 }
 
+function normalizedGatewayUrl(value: string): string {
+  try {
+    const url = new URL(value.trim());
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
+      return "";
+    }
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function renderGatewayCredentials() {
+  const section = document.getElementById("sec-gateway-keys");
+  if (!section) return;
+  const urlInput = document.getElementById("f-baseurl") as HTMLInputElement;
+  const keyInput = document.getElementById("f-gateway-key") as HTMLInputElement;
+  const addButton = document.getElementById("btn-gateway-key-add") as HTMLButtonElement;
+  const controls = document.getElementById("gateway-key-controls") as HTMLElement;
+  const list = document.getElementById("gateway-key-list") as HTMLElement;
+  const message = document.getElementById("gateway-key-status") as HTMLElement;
+  const address = document.getElementById("gateway-key-address") as HTMLElement;
+  const baseUrl = normalizedGatewayUrl(urlInput.value);
+  const isConfigured = Boolean(baseUrl && Object.values(state.models).some((entry) => normalizedGatewayUrl(entry.baseUrl) === baseUrl));
+
+  if (keyInput.dataset.baseUrl !== baseUrl) keyInput.value = "";
+  keyInput.dataset.baseUrl = baseUrl;
+  keyInput.disabled = !isConfigured || gatewayCredentialsUpdating;
+  addButton.disabled = keyInput.disabled || !keyInput.value.trim();
+  controls.classList.toggle("hidden", !isConfigured);
+  address.textContent = isConfigured ? baseUrl : "Save a model with this Base URL to manage its shared keys.";
+
+  const feedback = isConfigured && gatewayFeedback?.baseUrl === baseUrl ? gatewayFeedback : null;
+  message.textContent = feedback?.text || "";
+  message.className = `editor-status${feedback ? ` ${feedback.type}` : ""}`;
+
+  const keys = isConfigured ? state.gatewayCredentials?.[baseUrl]?.keys || [] : [];
+  list.innerHTML = keys.length
+    ? keys.map((_, index) => `
+        <span class="row-inline">
+          <span class="muted">Key ${index + 1}</span>
+          <button type="button" class="btn sm ghost" data-key-index="${index}" aria-label="Remove key ${index + 1}" ${gatewayCredentialsUpdating ? "disabled" : ""}>Remove</button>
+        </span>`).join("")
+    : `<span class="muted">No shared keys configured.</span>`;
+  list.querySelectorAll<HTMLButtonElement>("[data-key-index]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = keys[Number(btn.dataset.keyIndex)];
+      if (key) void saveGatewayCredentials(baseUrl, { removeIds: [key.id] });
+    });
+  });
+}
+
+async function saveGatewayCredentials(baseUrl: string, change: GatewayCredentialChange) {
+  if (gatewayCredentialsUpdating || !baseUrl) return;
+  const keyInput = document.getElementById("f-gateway-key") as HTMLInputElement;
+  gatewayCredentialsUpdating = true;
+  gatewayFeedback = null;
+  renderGatewayCredentials();
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_gateway_credentials",
+      arguments: { baseUrl, ...change },
+    });
+    const sc = res.structuredContent as GatewaysConfig | undefined;
+    if (res.isError || !sc?.models) throw new Error("Gateway credential update failed");
+    state.gatewayCredentials = sc.gatewayCredentials;
+    gatewayCredentialsRevision += 1;
+    if (change.addKeys) keyInput.value = "";
+    gatewayFeedback = {
+      baseUrl,
+      type: "ok",
+      text: change.addKeys ? "Shared gateway key added." : "Shared gateway key removed.",
+    };
+  } catch {
+    gatewayFeedback = { baseUrl, type: "err", text: "Could not update shared gateway keys." };
+  } finally {
+    gatewayCredentialsUpdating = false;
+    renderGatewayCredentials();
+  }
+}
+
+function booleanOptions(value?: boolean): string {
+  return `<option value="" ${value == null ? "selected" : ""}>Default</option>
+    <option value="true" ${value === true ? "selected" : ""}>Enabled</option>
+    <option value="false" ${value === false ? "selected" : ""}>Disabled</option>`;
+}
+
 function renderModelForm() {
   const el = document.getElementById("model-editor");
   if (!el) return;
@@ -582,6 +691,10 @@ function renderModelForm() {
   if (existingLimits) limitsOpen = existingLimits.open;
   const existingRouting = document.getElementById("sec-routing") as HTMLDetailsElement | null;
   if (existingRouting) routingOpen = existingRouting.open;
+  const existingCache = document.getElementById("sec-cache") as HTMLDetailsElement | null;
+  if (existingCache) cacheOpen = existingCache.open;
+  const existingGatewayCredentials = document.getElementById("sec-gateway-keys") as HTMLDetailsElement | null;
+  if (existingGatewayCredentials) gatewayCredentialsOpen = existingGatewayCredentials.open;
 
   const isEditing = Boolean(selectedAlias && state.models[selectedAlias]);
   const current: ModelConfig & { alias: string } =
@@ -635,15 +748,37 @@ function renderModelForm() {
           <span>Base URL</span>
           <input id="f-baseurl" class="mono" type="url" placeholder="https://gateway.example.com/v1" value="${esc(current.baseUrl)}" required />
         </label>
+        <label>API protocol
+          <select id="f-api-type">
+            <option value="chat_completions" ${current.apiType !== "responses" ? "selected" : ""}>Chat Completions</option>
+            <option value="responses" ${current.apiType === "responses" ? "selected" : ""}>Responses</option>
+          </select>
+        </label>
 
         <label>
           <span>API Key</span>
           <div class="key-row">
-            <input id="f-apikey" class="mono" type="password" placeholder="${(current as { hasApiKey?: boolean }).hasApiKey || current.apiKey ? "Configured (leave blank to keep)" : "sk-..."}" value="" />
+            <input id="f-apikey" class="mono" type="password" placeholder="${current.hasApiKey || current.apiKey ? "Configured (leave blank to keep)" : "sk-..."}" value="" />
             <button type="button" id="btn-toggle-key" class="btn">Show</button>
           </div>
         </label>
       </div>
+
+      <details id="sec-gateway-keys" class="form-disclosure" ${gatewayCredentialsOpen ? "open" : ""}>
+        <summary><span class="chevron" aria-hidden="true"></span><span>Shared Gateway Keys</span></summary>
+        <div class="disclosure-body">
+          <div id="gateway-key-address" class="editor-status mono"></div>
+          <div id="gateway-key-controls" class="form-section">
+            <div class="muted">New sessions try the model key first. Existing sessions prefer their last working key. The next key is tried only after HTTP 401.</div>
+            <div id="gateway-key-list" class="row-inline"></div>
+            <div class="key-row">
+              <input id="f-gateway-key" type="password" class="mono" autocomplete="new-password" placeholder="New shared key" aria-label="New shared key" />
+              <button id="btn-gateway-key-add" type="button" class="btn">Add Key</button>
+            </div>
+            <div id="gateway-key-status" class="editor-status" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+      </details>
 
       <details id="sec-limits" class="form-disclosure" ${limitsOpen ? "open" : ""}>
         <summary><span class="chevron" aria-hidden="true"></span><span>Limits &amp; Reasoning</span></summary>
@@ -714,6 +849,24 @@ function renderModelForm() {
         </div>
       </details>
 
+      <details id="sec-cache" class="form-disclosure" ${cacheOpen ? "open" : ""}>
+        <summary><span class="chevron" aria-hidden="true"></span><span>Prompt Caching</span></summary>
+        <div class="disclosure-body grid-3">
+          <label>
+            <span>Prompt cache key</span>
+            <select id="f-prompt-cache-key">${booleanOptions(current.promptCacheKey)}</select>
+          </label>
+          <label>
+            <span>Keep session cache warm</span>
+            <select id="f-keep-warm">${booleanOptions(current.keepWarm)}</select>
+          </label>
+          <label>
+            <span>Usage in streaming responses</span>
+            <select id="f-stream-usage">${booleanOptions(current.streamUsage)}</select>
+          </label>
+        </div>
+      </details>
+
       <div class="form-footer">
         <div id="editor-status" class="editor-status${statusInfo.cls ? ` ${statusInfo.cls}` : ""}" role="status" aria-live="polite">${esc(statusInfo.text)}</div>
         <button type="submit" class="btn primary">Save Model</button>
@@ -750,6 +903,26 @@ function renderModelForm() {
   document.getElementById("f-apikey")?.addEventListener("input", () => {
     apiKeyDirty = true;
   });
+
+  renderGatewayCredentials();
+  document.getElementById("f-baseurl")?.addEventListener("input", renderGatewayCredentials);
+  const gatewayKeyInput = document.getElementById("f-gateway-key") as HTMLInputElement;
+  const gatewayKeyAdd = document.getElementById("btn-gateway-key-add") as HTMLButtonElement;
+  const addGatewayKey = () => {
+    if (gatewayKeyAdd.disabled) return;
+    const baseUrl = gatewayKeyInput.dataset.baseUrl;
+    const key = gatewayKeyInput.value.trim();
+    if (baseUrl && key) void saveGatewayCredentials(baseUrl, { addKeys: [key] });
+  };
+  gatewayKeyInput.addEventListener("input", () => {
+    gatewayKeyAdd.disabled = gatewayKeyInput.disabled || !gatewayKeyInput.value.trim();
+  });
+  gatewayKeyInput.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" || ev.isComposing) return;
+    ev.preventDefault();
+    addGatewayKey();
+  });
+  gatewayKeyAdd.addEventListener("click", addGatewayKey);
 
   const fallbackInput = document.getElementById("f-fallback") as HTMLInputElement | null;
   const fallbackChips = document.getElementById("fallback-chips");
@@ -936,13 +1109,26 @@ function kpiCard(label: string, b?: UsageBucket): string {
   const extra: string[] = [];
   if (b.unpriced) extra.push(`${b.unpriced} unpriced`);
   if (b.missingUsage) extra.push(`${b.missingUsage} no-usage`);
+  if (b.cacheUnknown) extra.push(`${b.cacheUnknown} cache unknown`);
   const suffix = extra.length ? ` · ${extra.join(", ")}` : "";
+  const cacheRate = b.cachePromptTokens && typeof b.cacheHitTokens === "number"
+    ? `<div class="kpi-sub" title="Share of eligible input with reported cache usage">${Math.round(100 * b.cacheHitTokens / b.cachePromptTokens)}% of eligible input cached</div>`
+    : "";
   return `
     <div class="kpi">
       <div class="kpi-label">${esc(label)}</div>
       <div class="kpi-value">${esc(fmtUsd(b.costUsd))}</div>
       <div class="kpi-sub">${b.requests} req · ${esc(fmtTok(b.promptTokens))} in (${esc(fmtTok(b.cachedTokens))} cached) / ${esc(fmtTok(b.completionTokens))} out${esc(suffix)}</div>
+      ${cacheRate}
     </div>`;
+}
+
+function renderCacheStatus(record: UsageRecord): string {
+  if (record.cacheStatus === "hit" || (!record.cacheStatus && (record.cachedTokens ?? 0) > 0)) {
+    return `<span class="tag tag-ok">Hit</span>`;
+  }
+  if (record.cacheStatus === "miss") return `<span class="tag tag-warn">Miss</span>`;
+  return `<span class="muted">Unknown</span>`;
 }
 
 function renderUsage() {
@@ -963,7 +1149,8 @@ function renderUsage() {
           <td class="num">${esc(fmtTime(r.ts))}</td>
           <td title="${esc(r.upstreamModel || "")}">${esc(r.model || "?")}</td>
           <td>${esc(r.source || "")}${r.jobId ? ` <span class="mono-cell muted">${esc(r.jobId)}</span>` : ""}</td>
-          <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.promptTokens)) + cached}</td>
+          <td class="num">${(r.hasUsage === false || r.inputTokensKnown === false ? "—" : esc(fmtTok(r.promptTokens))) + cached}</td>
+          <td>${renderCacheStatus(r)}</td>
           <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.completionTokens)) + reasoning}</td>
           <td class="num">${esc(fmtUsd(r.costUsd ?? null))}${tier}</td>
           <td class="num">${typeof r.elapsedSec === "number" ? esc(r.elapsedSec.toFixed(1)) + "s" : ""}</td>
@@ -992,19 +1179,21 @@ function renderUsage() {
              ${kpiCard("All time", s.all)}
            </div>
            ${
-             byModel.length
+             byModel.length || s.keepalive?.requests
                ? `<div class="model-breakdown">${byModel
                    .map(
                      ([m, b]) =>
                        `<span class="model-chip"><strong>${esc(m)}</strong><span>${esc(fmtUsd(b.costUsd))} · ${b.requests} req</span></span>`
                    )
-                   .join("")}</div>`
+                   .join("")}${s.keepalive?.requests
+                     ? `<span class="model-chip"><strong>Keepalive</strong><span>${esc(fmtUsd(s.keepalive.costUsd))} · ${s.keepalive.requests} req · ${esc(fmtTok(s.keepalive.cachedTokens))} cached</span></span>`
+                     : ""}</div>`
                : ""
            }
            <div class="table-wrap">
              <table class="data">
-               <thead><tr><th class="num">Time</th><th>Model</th><th>Source</th><th class="num">In</th><th class="num">Out</th><th class="num">Cost</th><th class="num">Dur</th></tr></thead>
-               <tbody>${rows || `<tr><td colspan="7" class="muted">No requests recorded yet.</td></tr>`}</tbody>
+               <thead><tr><th class="num">Time</th><th>Model</th><th>Source</th><th class="num">In</th><th>Cache</th><th class="num">Out</th><th class="num">Cost</th><th class="num">Dur</th></tr></thead>
+               <tbody>${rows || `<tr><td colspan="8" class="muted">No requests recorded yet.</td></tr>`}</tbody>
              </table>
            </div>`
         : `<div class="muted">Loading usage...</div>`
@@ -1640,6 +1829,7 @@ async function refreshJobs() {
 }
 
 async function refreshConfig(resetForm = false) {
+  const credentialRevision = gatewayCredentialsRevision;
   try {
     const res = await app.callServerTool({
       name: "app_get_config",
@@ -1651,7 +1841,9 @@ async function refreshConfig(resetForm = false) {
     }
     const sc = res.structuredContent as GatewaysConfig | undefined;
     if (sc && sc.models) {
-      state = sc;
+      state = credentialRevision === gatewayCredentialsRevision
+        ? sc
+        : { ...sc, gatewayCredentials: state.gatewayCredentials };
       if (selectedAlias && !state.models[selectedAlias]) {
         selectedAlias = null;
       }
@@ -1666,6 +1858,8 @@ async function refreshConfig(resetForm = false) {
         }
         renderModelForm();
         formInitialized = true;
+      } else {
+        renderGatewayCredentials();
       }
       renderHeaderPill();
     }
@@ -1700,6 +1894,11 @@ async function saveDefaults() {
 
 let savingModelForm = false;
 
+function readBooleanOption(id: string): boolean | null {
+  const value = (document.getElementById(id) as HTMLSelectElement).value;
+  return value ? value === "true" : null;
+}
+
 async function saveModelForm(e: Event) {
   e.preventDefault();
   if (savingModelForm) return;
@@ -1707,6 +1906,7 @@ async function saveModelForm(e: Event) {
   const alias = (document.getElementById("f-alias") as HTMLInputElement).value.trim();
   const model = (document.getElementById("f-model") as HTMLInputElement).value.trim() || alias;
   const baseUrl = (document.getElementById("f-baseurl") as HTMLInputElement).value.trim();
+  const apiType = (document.getElementById("f-api-type") as HTMLSelectElement).value;
   const apiKey = (document.getElementById("f-apikey") as HTMLInputElement).value.trim();
   const ctxRaw = (document.getElementById("f-ctx") as HTMLInputElement).value.trim();
   const maxRaw = (document.getElementById("f-max") as HTMLInputElement).value.trim();
@@ -1742,6 +1942,7 @@ async function saveModelForm(e: Event) {
         previousAlias: selectedAlias,
         model,
         baseUrl,
+        apiType,
         ...(apiKeyDirty && apiKey
           ? { apiKey }
           : !selectedAlias && apiKey
@@ -1755,6 +1956,9 @@ async function saveModelForm(e: Event) {
         fallbackModel,
         pricing: pricingRaw || null,
         description: desc || "",
+        promptCacheKey: readBooleanOption("f-prompt-cache-key"),
+        keepWarm: readBooleanOption("f-keep-warm"),
+        streamUsage: readBooleanOption("f-stream-usage"),
         setAsDefault: isDefault,
       },
     });

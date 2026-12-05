@@ -578,7 +578,7 @@ describe("hooks/ask-guard.mjs", () => {
     assert.deepEqual(peekMulti, { decision: "allow" });
   });
 
-  it("AUTO_SESSION is enabled by default (opt-out =0), injects auto-<repo>-<modelSlug>, attaches short follow-ups to warm sessions, respects exclusions/conflicts/size(512K)/age resets", async () => {
+  it("AUTO_SESSION is enabled by default (opt-out =0), derives workspace-scoped IDs, attaches short follow-ups to warm sessions, respects exclusions and preserves long and idle histories", async () => {
     const autoTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-auto-"));
     const autoSessionsDir = path.join(autoTmp, "sessions");
     const repoDir = path.join(autoTmp, "My Cool_Repo");
@@ -595,19 +595,22 @@ describe("hooks/ask-guard.mjs", () => {
     };
     const disabledEnv = { ...baseEnv, EXTERNAL_MODELS_AUTO_SESSION: "0" };
     const autoEnv = { ...baseEnv };
+    const runAutoGuard = (mode, args, env, context) =>
+      runGuard(mode, args, env, { conversation_id: "fixture-chat", ...context });
 
     try {
       // 1. Enabled by default when EXTERNAL_MODELS_AUTO_SESSION is unset; disabled when "0"
-      const defaultOnOut = runGuard(
+      const defaultOnOut = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2500) },
         baseEnv,
         { cwd: repoDir }
       );
       assert.equal(defaultOnOut.decision, "allow");
-      assert.equal(defaultOnOut.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+      const autoId = defaultOnOut.overwrite?.session_id;
+      assert.match(autoId, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
 
-      const disabledOut = runGuard(
+      const disabledOut = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2500) },
         disabledEnv,
@@ -616,24 +619,24 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(disabledOut.decision, "allow");
       assert.equal(disabledOut.overwrite?.session_id, undefined);
 
-      // 2. Derives auto-<repo>-<modelSlug> from file_paths[0] git root
+      // 2. A file by itself cannot establish a conversation identity.
       const fromFile = runGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "Review this", file_paths: [srcFile] },
         autoEnv
       );
       assert.equal(fromFile.decision, "allow");
-      assert.equal(fromFile.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+      assert.equal(fromFile.overwrite?.session_id, undefined);
 
-      // 3. Falls back to payload.cwd when no file_paths, and to "default" when neither present
-      const fromCwd = runGuard(
+      // 3. Uses cwd for workspace identity and skips auto-session without a workspace or conversation.
+      const fromCwd = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
         autoEnv,
         { cwd: nestedDir }
       );
       assert.equal(fromCwd.decision, "allow");
-      assert.equal(fromCwd.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+      assert.equal(fromCwd.overwrite?.session_id, autoId);
 
       const fromDefault = runGuard(
         "sync",
@@ -641,40 +644,39 @@ describe("hooks/ask-guard.mjs", () => {
         autoEnv
       );
       assert.equal(fromDefault.decision, "allow");
-      assert.equal(fromDefault.overwrite?.session_id, "auto-default-gpt-6.2-sol");
+      assert.equal(fromDefault.overwrite?.session_id, undefined);
 
       // 4. Exclusions: small prompt (<2048 B) with 0 files, *-free, dry_run, reset_session, async wait_seconds: 0
       assert.equal(
-        runGuard("sync", { model: "gpt-6.2-sol", prompt: "short" }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        runAutoGuard("sync", { model: "gpt-6.2-sol", prompt: "short" }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
         undefined
       );
       assert.equal(
-        runGuard("sync", { model: "gpt-6.2-sol-free", prompt: "A".repeat(2200) }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
-        undefined
-      );
-      assert.deepEqual(
-        runGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), dry_run: true }, autoEnv, { cwd: repoDir }),
-        { decision: "allow" }
-      );
-      assert.equal(
-        runGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), reset_session: true }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        runAutoGuard("sync", { model: "gpt-6.2-sol-free", prompt: "A".repeat(2200) }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
         undefined
       );
       assert.equal(
-        runGuard("async", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 0 }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        runAutoGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), dry_run: true }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        autoId
+      );
+      assert.equal(
+        runAutoGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), reset_session: true }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        undefined
+      );
+      assert.equal(
+        runAutoGuard("async", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 0 }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
         undefined
       );
       // Async with default/positive wait_seconds IS eligible
-      const asyncEligible = runGuard(
+      const asyncEligible = runAutoGuard(
         "async",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 120 },
         autoEnv,
         { cwd: repoDir }
       );
-      assert.equal(asyncEligible.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+      assert.equal(asyncEligible.overwrite?.session_id, autoId);
 
       // 5. Existing auto-session: system conflict skips injection; matching/omitted system folds history bytes into totalBytes
-      const autoId = "auto-my-cool_repo-gpt-6.2-sol";
       await fsp.writeFile(
         path.join(autoSessionsDir, `${autoId}.json`),
         JSON.stringify({
@@ -689,7 +691,7 @@ describe("hooks/ask-guard.mjs", () => {
         })
       );
 
-      const sysConflict = runGuard(
+      const sysConflict = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", system: "Different system", prompt: "P".repeat(2500) },
         autoEnv,
@@ -699,7 +701,7 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(sysConflict.overwrite?.session_id, undefined);
 
       // ~10KB auto-session history + 2.5KB prompt: injects session_id without downgrading reasoning_effort
-      const folded = runGuard(
+      const folded = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", reasoning_effort: "high", prompt: "P".repeat(2500) },
         autoEnv,
@@ -711,7 +713,7 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(folded.overwrite?.reset_session, undefined);
 
       // 5b. Short file-less follow-up (<2048 B, 0 files) ALWAYS attaches to an existing warm autoSession
-      const shortFollowUp = runGuard(
+      const shortFollowUp = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "Now explain line 42 briefly" },
         autoEnv,
@@ -735,7 +737,7 @@ describe("hooks/ask-guard.mjs", () => {
           updatedAt: new Date().toISOString(),
         })
       );
-      const warm60kSync = runGuard(
+      const warm60kSync = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "What does line 42 return here?" },
         autoEnv,
@@ -746,23 +748,23 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(warm60kSync.overwrite?.reset_session, undefined);
 
       // 5d. Lane isolation: separate conversation_id payloads derive distinct autoSession IDs
-      const convA = runGuard(
+      const convA = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
         autoEnv,
         { cwd: repoDir, conversation_id: "lane-alpha" }
       );
-      const convB = runGuard(
+      const convB = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
         autoEnv,
         { cwd: repoDir, conversation_id: "lane-beta" }
       );
-      assert.equal(convA.overwrite?.session_id, "auto-my-cool_repo-lane-alpha-gpt-6.2-sol");
-      assert.equal(convB.overwrite?.session_id, "auto-my-cool_repo-lane-beta-gpt-6.2-sol");
+      assert.match(convA.overwrite?.session_id, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
+      assert.match(convB.overwrite?.session_id, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
       assert.notEqual(convA.overwrite?.session_id, convB.overwrite?.session_id);
 
-      // 6. Existing auto-session >= 1.2 MB sets overwrite.reset_session = true (while 26 KB does NOT reset)
+      // 6. Keep both normal and oversized histories. The server validates the full prompt budget.
       await fsp.writeFile(
         path.join(autoSessionsDir, `${autoId}.json`),
         JSON.stringify({
@@ -776,7 +778,7 @@ describe("hooks/ask-guard.mjs", () => {
           updatedAt: new Date().toISOString(),
         })
       );
-      const mediumKeep = runGuard(
+      const mediumKeep = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
         autoEnv,
@@ -799,7 +801,7 @@ describe("hooks/ask-guard.mjs", () => {
           updatedAt: new Date().toISOString(),
         })
       );
-      const largeReset = runGuard(
+      const largeReset = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
         autoEnv,
@@ -807,9 +809,9 @@ describe("hooks/ask-guard.mjs", () => {
       );
       assert.equal(largeReset.decision, "allow");
       assert.equal(largeReset.overwrite?.session_id, autoId);
-      assert.equal(largeReset.overwrite?.reset_session, true);
+      assert.equal(largeReset.overwrite?.reset_session, undefined);
 
-      // 7. Existing auto-session > 45 min old sets overwrite.reset_session = true
+      // 7. Local history survives an idle gap even when provider cache may expire.
       await fsp.writeFile(
         path.join(autoSessionsDir, `${autoId}.json`),
         JSON.stringify({
@@ -823,7 +825,7 @@ describe("hooks/ask-guard.mjs", () => {
           updatedAt: new Date(Date.now() - 50 * 60 * 1000).toISOString(),
         })
       );
-      const staleReset = runGuard(
+      const staleReset = runAutoGuard(
         "sync",
         { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
         autoEnv,
@@ -831,7 +833,7 @@ describe("hooks/ask-guard.mjs", () => {
       );
       assert.equal(staleReset.decision, "allow");
       assert.equal(staleReset.overwrite?.session_id, autoId);
-      assert.equal(staleReset.overwrite?.reset_session, true);
+      assert.equal(staleReset.overwrite?.reset_session, undefined);
     } finally {
       await fsp.rm(autoTmp, { recursive: true, force: true });
     }
