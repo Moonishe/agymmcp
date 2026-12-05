@@ -32,6 +32,16 @@
         ]
       },
       {
+        "matcher": "mcp_external-models_external-models_manage_external_session",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/ask-guard.mjs manage",
+            "timeout": 2
+          }
+        ]
+      },
+      {
         "matcher": "schedule",
         "hooks": [
           {

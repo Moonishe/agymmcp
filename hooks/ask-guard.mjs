@@ -34,6 +34,9 @@ const SESSIONS_DIR =
       ? path.join(path.dirname(process.env.EXTERNAL_MODELS_JOBS_DIR.trim()), "sessions")
       : path.join(DATA_DIR, "sessions"));
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const AUTO_SESSION_ENABLED = (process.env.EXTERNAL_MODELS_AUTO_SESSION || "").trim() === "1";
+const AUTO_SESSION_MAX_HISTORY_BYTES = 24 * 1024;
+const AUTO_SESSION_MAX_AGE_MS = 45 * 60 * 1000;
 const FAIL_OPEN = JSON.stringify({ decision: "allow" });
 const DENY_REASON =
   "Use start_external_task (adaptive wait_seconds: 135; call get_external_task only if status is running)";
@@ -271,8 +274,22 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
         bytes += dirEst.bytes;
         fileCount += dirEst.fileCount;
       } else if (m) {
-        const lines = Math.max(1, Number(m[3]) - Number(m[2]) + 1);
-        bytes += Math.ceil(Math.min(stat.size, lines * 120) * 1.1);
+        if (BINARY_EXTS.has(path.extname(filePath).toLowerCase())) {
+          continue;
+        }
+        const start = Math.max(1, Number(m[2]));
+        const end = Math.max(start, Number(m[3]));
+        const lines = Math.max(1, end - start + 1);
+        if (stat.size <= 5 * 1024 * 1024) {
+          const allLines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+          const sliceText = allLines
+            .slice(start - 1, end)
+            .map((line, i) => `${start + i}: ${line}`)
+            .join("\n");
+          bytes += Buffer.byteLength(JSON.stringify(sliceText), "utf8");
+        } else {
+          bytes += Math.ceil(Math.min(stat.size, lines * 120) * 1.1);
+        }
         fileCount += 1;
       } else {
         const lower = path.basename(filePath).toLowerCase();
@@ -287,6 +304,68 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
     }
   }
   return { bytes, fileCount };
+}
+
+function findGitRootDir(startPath) {
+  if (!startPath || typeof startPath !== "string") return null;
+  let dir;
+  try {
+    const abs = path.resolve(startPath);
+    try {
+      const st = fs.statSync(abs);
+      dir = st.isDirectory() ? abs : path.dirname(abs);
+    } catch {
+      dir = path.dirname(abs);
+    }
+  } catch {
+    return null;
+  }
+  let prev = "";
+  while (dir && dir !== prev) {
+    try {
+      if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    } catch {
+      // ignore fs errors
+    }
+    prev = dir;
+    dir = path.dirname(dir);
+  }
+  return null;
+}
+
+function slugifySessionPart(raw, fallback) {
+  const cleaned = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+  return cleaned || fallback;
+}
+
+function deriveAutoSessionId(args, payload, modelKey) {
+  let repoName = "";
+  const firstSpec = Array.isArray(args.file_paths) ? String(args.file_paths[0] || "").trim() : "";
+  if (firstSpec) {
+    const rm = /^(.+):(\d+)-(\d+)$/.exec(firstSpec);
+    const rawPath = rm ? rm[1] : firstSpec;
+    const candidatePath = /[*?[\]{}]/.test(rawPath) ? splitGlobRoot(rawPath).root : rawPath;
+    const gitRoot = findGitRootDir(candidatePath);
+    if (gitRoot) repoName = path.basename(gitRoot);
+  }
+  if (!repoName && typeof payload?.cwd === "string" && payload.cwd.trim()) {
+    const cwdAbs = path.resolve(payload.cwd.trim());
+    const gitRoot = findGitRootDir(cwdAbs);
+    repoName = path.basename(gitRoot || cwdAbs);
+  }
+  const modelSlug = slugifySessionPart(modelKey, "default").slice(0, 36);
+  const maxRepoLen = Math.max(8, 80 - 6 - modelSlug.length); // "auto-" (5) + "-" (1)
+  const repoSlug = slugifySessionPart(repoName, "default").slice(0, maxRepoLen).replace(/[^a-z0-9]+$/g, "") || "default";
+  const candidate = `auto-${repoSlug}-${modelSlug}`.slice(0, 80);
+  if (!candidate.includes("..") && SESSION_ID_RX.test(candidate)) {
+    return candidate;
+  }
+  return "auto-default-default";
 }
 
 function parseNumericToken(val) {
@@ -344,24 +423,53 @@ async function main() {
   }
 
   // Mode "poll": auto-enable long-poll wait_seconds: 120 when omitted on get_external_task,
-  // coerce numeric strings, and clamp to 0..150 (explicit wait_seconds: 0 is preserved).
+  // coerce numeric strings, clamp to 0..150 (explicit wait_seconds: 0 is preserved),
+  // and default multi-job blocking polls to mode: "any" when omitted.
   if (mode === "poll") {
+    const pollOverwrite = {};
     const rawWait = args.wait_seconds;
     const isOmitted =
       rawWait === undefined ||
       rawWait === null ||
       (typeof rawWait === "string" && rawWait.trim() === "");
+    let effectiveWait = 120;
     if (isOmitted) {
-      process.stdout.write(JSON.stringify({ decision: "allow", overwrite: { wait_seconds: 120 } }));
-      return;
-    }
-    const parsedWait = parseNumericToken(rawWait);
-    if (parsedWait !== null) {
-      const clamped = Math.max(0, Math.min(150, parsedWait.num));
-      if (parsedWait.wasString || clamped !== rawWait) {
-        process.stdout.write(JSON.stringify({ decision: "allow", overwrite: { wait_seconds: clamped } }));
-        return;
+      pollOverwrite.wait_seconds = 120;
+      effectiveWait = 120;
+    } else {
+      const parsedWait = parseNumericToken(rawWait);
+      if (parsedWait !== null) {
+        const clamped = Math.max(0, Math.min(150, parsedWait.num));
+        effectiveWait = clamped;
+        if (parsedWait.wasString || clamped !== rawWait) {
+          pollOverwrite.wait_seconds = clamped;
+        }
       }
+    }
+
+    const uniqueIds = new Set();
+    if (typeof args.job_id === "string" && args.job_id.trim()) {
+      uniqueIds.add(args.job_id.trim());
+    } else if (typeof args.job_id === "number" && Number.isFinite(args.job_id)) {
+      uniqueIds.add(String(args.job_id));
+    }
+    if (Array.isArray(args.job_ids)) {
+      for (const jid of args.job_ids) {
+        const s = String(jid ?? "").trim();
+        if (s) uniqueIds.add(s);
+      }
+    }
+    const modeOmitted =
+      args.mode === undefined ||
+      args.mode === null ||
+      (typeof args.mode === "string" && args.mode.trim() === "");
+    if (uniqueIds.size > 1 && modeOmitted && effectiveWait > 0) {
+      pollOverwrite.mode = "any";
+    }
+
+    if (Object.keys(pollOverwrite).length > 0) {
+      process.stdout.write(JSON.stringify({ decision: "allow", overwrite: pollOverwrite }));
+      return;
     }
     process.stdout.write(FAIL_OPEN);
     return;
@@ -388,6 +496,17 @@ async function main() {
     return;
   }
 
+  // Mode "manage": apply sync guardrails only when manage_external_session action === "send"; fail open otherwise.
+  if (mode === "manage") {
+    if (args.action !== "send") {
+      process.stdout.write(FAIL_OPEN);
+      return;
+    }
+  } else if (mode !== "sync" && mode !== "async") {
+    process.stdout.write(FAIL_OPEN);
+    return;
+  }
+
   // Always let dry_run pre-flight inspections execute unmodified
   if (args.dry_run === true) {
     process.stdout.write(FAIL_OPEN);
@@ -396,6 +515,8 @@ async function main() {
 
   const overwrite = {};
   const effort = typeof args.reasoning_effort === "string" ? args.reasoning_effort.trim().toLowerCase() : "";
+  const hasExplicitSessionId =
+    typeof args.session_id === "string" ? args.session_id.trim().length > 0 : Boolean(args.session_id);
   const existingSession =
     args.reset_session === true ? null : loadSessionSafe(args.session_id);
   const historyBytes = estimateSessionHistoryBytes(existingSession);
@@ -403,6 +524,7 @@ async function main() {
     ? (typeof existingSession.system === "string" ? existingSession.system : "")
     : (typeof args.system === "string" ? args.system : "");
   // Use JSON-serialized byte length so escaped newlines/quotes/backslashes near 8 KB don't slip past eide.pro limit.
+  const rawPromptBytes = typeof args.prompt === "string" ? Buffer.byteLength(args.prompt, "utf8") : 0;
   const promptBytes = typeof args.prompt === "string" ? Buffer.byteLength(JSON.stringify(args.prompt), "utf8") : 0;
   const systemBytes = effectiveSystem ? Buffer.byteLength(JSON.stringify(effectiveSystem), "utf8") : 0;
   const attachEst = estimateAttachmentBytes(
@@ -413,8 +535,8 @@ async function main() {
   const fileCount = attachEst.fileCount;
   const attachBytes = attachEst.bytes;
   const wrapperBytes = fileCount > 0 ? Math.min(promptBytes, 600) + 80 + fileCount * 100 : 0;
-  const totalBytes = promptBytes + systemBytes + historyBytes + attachBytes + wrapperBytes;
-  const estRequestBytes = totalBytes + 300;
+  let totalBytes = promptBytes + systemBytes + historyBytes + attachBytes + wrapperBytes;
+  let estRequestBytes = totalBytes + 300;
 
   // Enforce gateway maxRequestBytes (e.g. 8 KB on eide.pro *-free) in BOTH sync and async modes
   const config = loadConfigSafe();
@@ -425,6 +547,40 @@ async function main() {
       Object.keys(config.models)[0]
     : "";
   const entry = modelKey ? config?.models?.[modelKey] : null;
+
+  // Opt-in auto-session_id injection for prefix-cache reuse across turns
+  const parsedAsyncWait = mode === "async" ? parseNumericToken(args.wait_seconds) : null;
+  const autoSessionModeOk =
+    mode === "sync" || (mode === "async" && (parsedAsyncWait === null || parsedAsyncWait.num !== 0));
+  if (
+    AUTO_SESSION_ENABLED &&
+    autoSessionModeOk &&
+    !hasExplicitSessionId &&
+    args.reset_session !== true &&
+    !modelKey.endsWith("-free") &&
+    !entry?.maxRequestBytes &&
+    !(rawPromptBytes < 2048 && fileCount === 0)
+  ) {
+    const autoId = deriveAutoSessionId(args, payload, modelKey);
+    const autoSession = loadSessionSafe(autoId);
+    const argSys = typeof args.system === "string" ? args.system : "";
+    const storedSys = typeof autoSession?.system === "string" ? autoSession.system : "";
+    const systemConflicts = Boolean(autoSession && argSys.length > 0 && argSys !== storedSys);
+    if (!systemConflicts) {
+      overwrite.session_id = autoId;
+      if (autoSession) {
+        const autoHistoryBytes = estimateSessionHistoryBytes(autoSession);
+        const updatedMs = Date.parse(autoSession.updatedAt || autoSession.createdAt || "");
+        const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs > AUTO_SESSION_MAX_AGE_MS;
+        if (autoHistoryBytes >= AUTO_SESSION_MAX_HISTORY_BYTES || isStale) {
+          overwrite.reset_session = true;
+        } else {
+          totalBytes += autoHistoryBytes;
+          estRequestBytes += autoHistoryBytes;
+        }
+      }
+    }
+  }
   if (entry?.maxRequestBytes && estRequestBytes > entry.maxRequestBytes) {
     const paidBase = modelKey.endsWith("-free") ? modelKey.slice(0, -5) : "";
     const hint =
@@ -442,13 +598,13 @@ async function main() {
     return;
   }
 
-  if (mode === "sync") {
-    if (totalBytes >= 40_000 || (effort === "xhigh" && fileCount > 0)) {
+  if (mode === "sync" || mode === "manage") {
+    if (totalBytes >= 40_000 || ((effort === "xhigh" || effort === "max") && fileCount > 0)) {
       process.stdout.write(JSON.stringify({ decision: "deny", reason: DENY_REASON }));
       return;
     }
 
-    if (effort === "xhigh") {
+    if (effort === "xhigh" || effort === "max") {
       overwrite.reasoning_effort = totalBytes >= 12_000 || fileCount >= 2 ? "medium" : "high";
     } else if (effort === "high" && (totalBytes >= 12_000 || fileCount >= 2)) {
       overwrite.reasoning_effort = "medium";
@@ -460,11 +616,15 @@ async function main() {
   const defaultEffortRaw = entry?.defaultReasoningEffort || config?.defaultReasoningEffort || "";
   const defaultEffort = typeof defaultEffortRaw === "string" ? defaultEffortRaw.trim().toLowerCase() : "";
   const effectiveEffort = overwrite.reasoning_effort || effort || defaultEffort;
-  const parsedMaxTokens = parseNumericToken(args.max_tokens);
+  const parsedMaxTokens = mode === "manage" ? null : parseNumericToken(args.max_tokens);
   if (parsedMaxTokens !== null) {
     if (effectiveEffort !== "low") {
       const minTokens =
-        effectiveEffort === "xhigh" ? 65536 : effectiveEffort === "high" ? 32768 : 16384;
+        effectiveEffort === "xhigh" || effectiveEffort === "max"
+          ? 65536
+          : effectiveEffort === "high"
+            ? 32768
+            : 16384;
       if (parsedMaxTokens.num <= 0 || parsedMaxTokens.num < minTokens) {
         overwrite.max_tokens = minTokens;
       } else if (parsedMaxTokens.wasString) {

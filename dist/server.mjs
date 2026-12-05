@@ -40,6 +40,33 @@ const MAX_WAIT_SECONDS = 150;
 const APP_URI = "ui://external-models/panel.html";
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 523, 524]);
 const PROVIDER_DEAD_STATUSES = new Set([401, 402, 403]);
+const KEEPALIVE_DEAD_STATUSES = new Set([400, 401, 402, 403, 422, 429]);
+const KEEPALIVE_ENABLED = ["1", "true"].includes(
+  (process.env.EXTERNAL_MODELS_KEEPALIVE || "").trim().toLowerCase()
+);
+const KEEPALIVE_INTERVAL_MS = (() => {
+  const raw = (process.env.EXTERNAL_MODELS_KEEPALIVE_INTERVAL_MS || "").trim();
+  if (raw === "") return 240_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 240_000;
+})();
+const KEEPALIVE_MAX_PINGS = (() => {
+  const raw = (process.env.EXTERNAL_MODELS_KEEPALIVE_MAX_PINGS || "").trim();
+  if (raw === "") return 2;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.min(3, Math.trunc(n))) : 2;
+})();
+const KEEPALIVE_MIN_PROMPT_TOKENS = 1024;
+const KEEPALIVE_TIMEOUT_MS = 15_000;
+const DEFAULT_SESSION_TTL_HOURS = 24;
+const SESSION_TTL_HOURS = (() => {
+  const raw = (process.env.EXTERNAL_MODELS_SESSION_TTL_HOURS || "").trim();
+  if (raw === "") return DEFAULT_SESSION_TTL_HOURS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_SESSION_TTL_HOURS;
+})();
+const SESSION_TTL_MS = SESSION_TTL_HOURS > 0 ? Math.round(SESSION_TTL_HOURS * 60 * 60 * 1000) : 0;
+const AUTO_PRUNE_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_STORED_JOBS = 200;
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 const SYNC_DEADLINE_MS = 165_000;
@@ -51,11 +78,18 @@ const SYNC_SESSION_LOCK_WAIT_MS = (() => {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 10_000;
 })();
 const jobs = new Map();
+const diskJobCache = new Map();
 const sessions = new Map();
 // session_id -> mtimeMs of the on-disk JSON backing the cached in-memory copy (detects writes by other server processes)
 const sessionDiskMtimes = new Map();
 const sessionLocks = new Map();
+const keepaliveTimers = new Map();
+const keepaliveDead = new Set();
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+let lastSessionPruneAt = 0;
+let sessionPruneInFlight = null;
+let lastJobsPruneAt = 0;
+let jobsPruneInFlight = null;
 
 let asyncDispatcherPromise = null;
 async function getAsyncDispatcher() {
@@ -241,6 +275,56 @@ function stripReasoningBlocks(text) {
     .trim();
 }
 
+const SESSION_FILE_LOCK_STALE_MS = 30_000;
+const SESSION_FILE_LOCK_TIMEOUT_MS = 5_000;
+
+async function withSessionFileLock(sessionId, fn, opts = {}) {
+  const id = validateSessionId(sessionId);
+  const fp = sessionFilePath(id);
+  const lockPath = `${fp}.lock`;
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : SESSION_FILE_LOCK_TIMEOUT_MS;
+  const staleMs = Number.isFinite(opts.staleMs) ? opts.staleMs : SESSION_FILE_LOCK_STALE_MS;
+  await fsp.mkdir(SESSIONS_DIR, { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  let delayMs = 20;
+  while (true) {
+    try {
+      const fh = await fsp.open(lockPath, "wx");
+      try {
+        await fh.writeFile(`${process.pid}:${Date.now()}\n`, "utf8").catch(() => {});
+      } finally {
+        await fh.close().catch(() => {});
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = await fsp.stat(lockPath);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          await fsp.unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === "ENOENT") continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring file lock for session "${id}"`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(250, delayMs * 2);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      await fsp.unlink(lockPath).catch(() => {});
+    }
+  }
+}
+
 function normalizeSessionRecord(raw, fallbackId) {
   if (!raw || typeof raw !== "object") return null;
   const sid = typeof raw.session_id === "string" && raw.session_id.trim() ? raw.session_id.trim() : fallbackId;
@@ -260,9 +344,22 @@ function normalizeSessionRecord(raw, fallbackId) {
       if (typeof v === "string" && v) attachedStamps[String(k).replace(/\\/g, "/").toLowerCase()] = v;
     }
   }
+  let model = typeof raw.model === "string" ? raw.model : "";
+  if (model) {
+    try {
+      const models = loadConfig().models || {};
+      if (!models[model]) {
+        const matchedAlias = Object.keys(models).find((k) => models[k]?.model === model);
+        if (matchedAlias) model = matchedAlias;
+      }
+    } catch {
+      // ignore config read error during normalization
+    }
+  }
   return {
     session_id: sid,
-    model: typeof raw.model === "string" ? raw.model : "",
+    model,
+    upstreamModel: typeof raw.upstreamModel === "string" && raw.upstreamModel ? raw.upstreamModel : null,
     system: typeof raw.system === "string" && raw.system.length > 0 ? raw.system : null,
     messages,
     attached_files: attachedFiles,
@@ -277,6 +374,7 @@ function summarizeSession(s) {
   return {
     session_id: s.session_id,
     model: s.model,
+    upstreamModel: s.upstreamModel ?? null,
     system: s.system ?? null,
     messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
     attachedFilesCount: Array.isArray(s.attached_files) ? s.attached_files.length : 0,
@@ -292,6 +390,7 @@ async function persistSession(session) {
   const serializable = {
     session_id: session.session_id,
     model: session.model,
+    ...(session.upstreamModel ? { upstreamModel: session.upstreamModel } : {}),
     system: session.system ?? null,
     messages: session.messages,
     attached_files: session.attached_files,
@@ -304,9 +403,21 @@ async function persistSession(session) {
   await fsp.mkdir(SESSIONS_DIR, { recursive: true });
   const tmp = `${fp}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
   await fsp.writeFile(tmp, payload, "utf8");
-  try {
-    await fsp.rename(tmp, fp);
-  } catch {
+  let renamed = false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await fsp.rename(tmp, fp);
+      renamed = true;
+      break;
+    } catch (err) {
+      if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+  }
+  if (!renamed) {
     await fsp.writeFile(fp, payload, "utf8");
     await fsp.unlink(tmp).catch(() => {});
   }
@@ -346,7 +457,168 @@ async function loadSession(sessionId) {
   }
 }
 
-async function loadAllSessions() {
+function hasRunningSessionJob(sessionId) {
+  for (const j of jobs.values()) {
+    if (j.status === "running" && j.sessionId === sessionId) return true;
+  }
+  return false;
+}
+
+function isSessionActive(sessionId) {
+  return sessionLocks.has(sessionId) || hasRunningSessionJob(sessionId);
+}
+
+function parseMaxAgeHours(raw, fallbackHours) {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    return fallbackHours;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error("max_age_hours must be a non-negative number.");
+  }
+  return n;
+}
+
+async function pruneExpiredSessions(ttlMs = SESSION_TTL_MS, opts = {}) {
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  const force = opts.force === true;
+  const effectiveTtlMs = Number.isFinite(ttlMs) ? ttlMs : 0;
+  if (effectiveTtlMs <= 0) {
+    return {
+      prunedCount: 0,
+      prunedIds: [],
+      skippedActive: 0,
+      ttlHours: 0,
+      remainingCount: sessions.size,
+    };
+  }
+  if (!force) {
+    if (sessionPruneInFlight) return sessionPruneInFlight;
+    if (lastSessionPruneAt > 0 && now - lastSessionPruneAt < AUTO_PRUNE_MIN_INTERVAL_MS) {
+      return {
+        prunedCount: 0,
+        prunedIds: [],
+        skippedActive: 0,
+        ttlHours: Math.round((effectiveTtlMs / 3_600_000) * 1000) / 1000,
+        remainingCount: sessions.size,
+        throttled: true,
+      };
+    }
+  }
+
+  const run = async () => {
+    const candidateIds = new Set(sessions.keys());
+    try {
+      const entries = await fsp.readdir(SESSIONS_DIR);
+      for (const name of entries) {
+        if (!name.endsWith(".json") || name.includes(".tmp-")) continue;
+        const id = name.slice(0, -5);
+        if (!id || id.includes("..") || !SESSION_ID_RX.test(id)) continue;
+        candidateIds.add(id);
+      }
+    } catch {
+      // SESSIONS_DIR may not exist yet
+    }
+
+    const prunedIds = [];
+    let skippedActive = 0;
+    for (const id of candidateIds) {
+      if (isSessionActive(id)) {
+        skippedActive += 1;
+        continue;
+      }
+      const session = await loadSession(id).catch(() => null);
+      if (!session) {
+        sessions.delete(id);
+        sessionDiskMtimes.delete(id);
+        continue;
+      }
+      let ts = Date.parse(session.updatedAt || session.createdAt || "");
+      if (!Number.isFinite(ts)) {
+        ts = sessionDiskMtimes.get(id) ?? NaN;
+      }
+      if (!Number.isFinite(ts) || now - ts <= effectiveTtlMs) {
+        continue;
+      }
+
+      try {
+        const outcome = await withSessionLock(
+          id,
+          async () => {
+            if (hasRunningSessionJob(id)) {
+              return { pruned: false, active: true };
+            }
+            const fresh = await loadSession(id).catch(() => null);
+            if (!fresh) {
+              sessions.delete(id);
+              sessionDiskMtimes.delete(id);
+              return { pruned: false, active: false };
+            }
+            let freshTs = Date.parse(fresh.updatedAt || fresh.createdAt || "");
+            if (!Number.isFinite(freshTs)) {
+              freshTs = sessionDiskMtimes.get(id) ?? NaN;
+            }
+            if (!Number.isFinite(freshTs) || now - freshTs <= effectiveTtlMs) {
+              return { pruned: false, active: false };
+            }
+            sessions.delete(id);
+            sessionDiskMtimes.delete(id);
+            cancelKeepalive(id);
+            const fp = sessionFilePath(id);
+            try {
+              await fsp.unlink(fp);
+            } catch (err) {
+              if (err?.code !== "ENOENT") throw err;
+            }
+            return { pruned: true, active: false };
+          },
+          { waitMs: 1 }
+        );
+        if (outcome.pruned) {
+          prunedIds.push(id);
+        } else if (outcome.active) {
+          skippedActive += 1;
+        }
+      } catch {
+        // Lock acquired concurrently while deciding to prune — treat as active and skip safely.
+        skippedActive += 1;
+      }
+    }
+
+    for (const id of [...sessionDiskMtimes.keys()]) {
+      if (!sessions.has(id)) {
+        sessionDiskMtimes.delete(id);
+      }
+    }
+
+    if (!force || (SESSION_TTL_MS > 0 && effectiveTtlMs <= SESSION_TTL_MS)) {
+      lastSessionPruneAt = Date.now();
+    }
+
+    return {
+      prunedCount: prunedIds.length,
+      prunedIds,
+      skippedActive,
+      ttlHours: Math.round((effectiveTtlMs / 3_600_000) * 1000) / 1000,
+      remainingCount: sessions.size,
+    };
+  };
+
+  if (force) {
+    return run();
+  }
+  sessionPruneInFlight = run().finally(() => {
+    sessionPruneInFlight = null;
+  });
+  return sessionPruneInFlight;
+}
+
+async function maybeAutoPruneSessions() {
+  if (SESSION_TTL_MS <= 0) return null;
+  return pruneExpiredSessions(SESSION_TTL_MS, { force: false });
+}
+
+async function loadAllSessions(opts = {}) {
   const onDisk = new Set();
   try {
     const entries = await fsp.readdir(SESSIONS_DIR);
@@ -366,43 +638,351 @@ async function loadAllSessions() {
       sessionDiskMtimes.delete(id);
     }
   }
+  if (opts.skipAutoPrune !== true) {
+    await maybeAutoPruneSessions().catch(() => null);
+  }
   return [...sessions.values()].sort(
     (a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0)
   );
 }
 
-async function clearSession(sessionId) {
-  return withSessionLock(sessionId, async () => {
-    const existing = await loadSession(sessionId);
-    if (!existing) {
-      throw new Error(`Session not found: "${validateSessionId(sessionId)}"`);
+function stripAttachedFileBlocksForSummary(content) {
+  return String(content ?? "").replace(
+    /=== FILE:\s*([^\r\n]+?)\s*===[\s\S]*?=== END FILE ===/g,
+    (_m, label) => `[Attached file: ${String(label || "").trim()}]`
+  );
+}
+
+function buildExtractiveSummary(olderMessages, attachedFiles = []) {
+  const bullets = [];
+  const maxPerMsg = 240;
+  const maxTotalChars = 2400;
+
+  for (const msg of olderMessages) {
+    if (!msg || typeof msg.content !== "string") continue;
+    const cleaned = stripAttachedFileBlocksForSummary(msg.content).trim();
+    if (!cleaned) continue;
+
+    // Preserve existing bullets if re-compacting an earlier compacted summary pair
+    if (msg.role === "user" && cleaned.startsWith("[Compacted conversation summary")) {
+      const body = cleaned.replace(/^\[Compacted conversation summary[^\]]*\]\s*/i, "").trim();
+      for (const line of body.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        bullets.push(t.startsWith("-") || t.startsWith("*") ? t : `- ${t}`);
+      }
+      continue;
     }
-    existing.messages = [];
-    existing.attached_files = [];
-    existing.attached_stamps = {};
-    existing.cachedTokens = 0;
-    existing.updatedAt = new Date().toISOString();
-    sessions.set(existing.session_id, existing);
-    await persistSession(existing);
-    return existing;
-  });
+    if (
+      msg.role === "assistant" &&
+      /^Understood\.\s+I have the compacted context/i.test(cleaned)
+    ) {
+      continue;
+    }
+
+    const lines = cleaned
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const snippetParts = [];
+    let len = 0;
+    for (const line of lines) {
+      if (snippetParts.length >= 3 || len >= maxPerMsg) break;
+      const piece = line.replace(/\s+/g, " ");
+      const remaining = maxPerMsg - len;
+      snippetParts.push(piece.length > remaining ? `${piece.slice(0, Math.max(0, remaining - 1))}…` : piece);
+      len += piece.length + 3;
+    }
+    const snippet = snippetParts.join(" | ");
+    if (snippet) {
+      const roleLabel = msg.role === "user" ? "User" : "Assistant";
+      bullets.push(`- **${roleLabel}**: ${snippet}`);
+    }
+  }
+
+  if (Array.isArray(attachedFiles) && attachedFiles.length > 0) {
+    const shown = attachedFiles.slice(0, 12).join(", ");
+    const more = attachedFiles.length > 12 ? ` (+${attachedFiles.length - 12} more)` : "";
+    bullets.push(`- **Previously attached files** (contents dropped by compaction; re-attach to reload): ${shown}${more}`);
+  }
+
+  if (bullets.length === 0) {
+    return "- Earlier conversation turns condensed.";
+  }
+
+  let out = bullets.join("\n");
+  if (out.length > maxTotalChars) {
+    const head = bullets.slice(0, 4).join("\n");
+    const tail = [];
+    let budget = Math.max(400, maxTotalChars - head.length - 60);
+    for (let i = bullets.length - 1; i >= 4; i -= 1) {
+      const b = bullets[i];
+      if (b.length + 1 > budget) break;
+      tail.unshift(b);
+      budget -= b.length + 1;
+    }
+    out = tail.length > 0
+      ? `${head}\n- *(... ${Math.max(1, bullets.length - 4 - tail.length)} earlier entries omitted ...)*\n${tail.join("\n")}`
+      : `${out.slice(0, maxTotalChars - 1)}…`;
+  }
+  return out;
+}
+
+function buildCompactionTranscript(olderMessages, maxChars = 24_000) {
+  const parts = [];
+  for (let i = 0; i < olderMessages.length; i += 1) {
+    const m = olderMessages[i];
+    if (!m || typeof m.content !== "string") continue;
+    const cleaned = stripAttachedFileBlocksForSummary(m.content).trim();
+    if (!cleaned) continue;
+    const capped = cleaned.length > 2500 ? `${cleaned.slice(0, 2500)}\n...[truncated]` : cleaned;
+    parts.push(`[Message ${i + 1} - ${m.role}]:\n${capped}`);
+  }
+  const joined = parts.join("\n\n");
+  if (joined.length <= maxChars) return joined;
+  const half = Math.floor((maxChars - 80) / 2);
+  return `${joined.slice(0, half)}\n\n...[middle turns omitted for brevity]...\n\n${joined.slice(-half)}`;
+}
+
+async function compactSession(sessionId, opts = {}) {
+  const id = validateSessionId(sessionId);
+  let keepTurns = 2;
+  if (opts.keepTurns !== undefined && opts.keepTurns !== null) {
+    const n = Number(opts.keepTurns);
+    if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) {
+      throw new Error("keep_turns must be a non-negative integer.");
+    }
+    keepTurns = n;
+  }
+  const localOnly = opts.localOnly === true;
+
+  return withSessionLock(
+    id,
+    async () => {
+      cancelKeepalive(id);
+      const session = await loadSession(id);
+      if (!session) {
+        throw new Error(`Session not found: "${id}"`);
+      }
+      const beforeMessages = session.messages.length;
+      const beforeChars = session.messages.reduce((acc, m) => acc + String(m?.content || "").length, 0);
+      const keepMsgCount = keepTurns * 2;
+      const hasAnchor =
+        beforeMessages >= 2 &&
+        session.messages[0]?.role === "user" &&
+        session.messages[1]?.role === "assistant" &&
+        !String(session.messages[0]?.content || "").startsWith("[Compacted conversation summary") &&
+        String(session.messages[0]?.content || "").includes("=== FILE: ");
+      const anchor = hasAnchor ? session.messages.slice(0, 2) : [];
+      const bodyStart = anchor.length;
+
+      if (beforeMessages <= bodyStart + keepMsgCount || beforeMessages === 0) {
+        return {
+          compacted: false,
+          session_id: id,
+          reason: "Session is already compact",
+          mode: "none",
+          beforeMessages,
+          afterMessages: beforeMessages,
+          beforeChars,
+          afterChars: beforeChars,
+          savedChars: 0,
+          summaryPreview: "",
+          session: summarizeSession(session),
+          _fullSession: session,
+        };
+      }
+
+      const splitIdx = keepMsgCount > 0 ? beforeMessages - keepMsgCount : beforeMessages;
+      const older = session.messages.slice(bodyStart, splitIdx);
+      const recent = keepMsgCount > 0 ? session.messages.slice(splitIdx) : [];
+
+      if (
+        older.length === 2 &&
+        String(older[0]?.content || "").startsWith("[Compacted conversation summary")
+      ) {
+        return {
+          compacted: false,
+          session_id: id,
+          reason: "Already compacted",
+          mode: "none",
+          beforeMessages,
+          afterMessages: beforeMessages,
+          beforeChars,
+          afterChars: beforeChars,
+          savedChars: 0,
+          summaryPreview: "",
+          session: summarizeSession(session),
+          _fullSession: session,
+        };
+      }
+
+      const preservedMsgs = [...anchor, ...recent];
+      let keepFiles = Array.isArray(session.attached_files) ? [...session.attached_files] : [];
+      let keptFileKeys = new Set();
+      if (keepFiles.length > 0) {
+        const preservedFileKeys = new Set();
+        const fileHeaderRx =
+          /^=== FILE:\s+(.+?)(?:\s+\((?:lines\s+\d+-\d+\s+of\s+\d+(?:,\s*UPDATED since earlier turn)?|UPDATED since earlier turn)\))?\s+===$/gm;
+        for (const m of preservedMsgs) {
+          const text = String(m?.content || "");
+          let match;
+          while ((match = fileHeaderRx.exec(text)) !== null) {
+            const rawLabel = match[1].trim();
+            if (!rawLabel) continue;
+            preservedFileKeys.add(path.resolve(rawLabel).replace(/\\/g, "/").toLowerCase());
+            preservedFileKeys.add(rawLabel.replace(/\\/g, "/").toLowerCase());
+          }
+        }
+        keepFiles = keepFiles.filter((spec) => {
+          const parsed = parseFileSpec(String(spec).replace(/\\/g, "/"));
+          const normKey = parsed.filePath.replace(/\\/g, "/").toLowerCase();
+          return preservedFileKeys.has(normKey);
+        });
+        keptFileKeys = new Set(
+          keepFiles.map((f) => parseFileSpec(String(f).replace(/\\/g, "/")).filePath.replace(/\\/g, "/").toLowerCase())
+        );
+      }
+
+      let summaryText = "";
+      let mode = "local";
+      let fallbackReason = null;
+
+      if (localOnly) {
+        summaryText = buildExtractiveSummary(older, keepFiles);
+        mode = "local";
+      } else {
+        try {
+          const config = loadConfig();
+          const models = config.models || {};
+          const modelKey =
+            (session.model && models[session.model] ? session.model : null) ||
+            (config.defaultModel && models[config.defaultModel] ? config.defaultModel : null) ||
+            Object.keys(models)[0];
+          if (!modelKey || !models[modelKey]) {
+            throw new Error("No configured model available for compaction");
+          }
+          const transcript = buildCompactionTranscript(older);
+          const compactRes = await callExternalModel(
+            {
+              model: modelKey,
+              system:
+                "You compact earlier turns of a technical chat session. Output tight bullet points covering: (1) Key decisions & conclusions, (2) File/code findings & symbols, (3) Open items & constraints. No preamble, max 350 words.",
+              prompt: `Compact these ${older.length} earlier messages into a concise memory summary:\n\n${transcript}`,
+              reasoning_effort: "low",
+              max_tokens: 2048,
+              inline: true,
+            },
+            {
+              deadlineMs: 30_000,
+              maxRetries: 1,
+              backoffBaseMs: 500,
+              jitter: false,
+              source: "session_compact",
+            }
+          );
+          const clean = stripReasoningBlocks(compactRes?._assistantContent ?? "");
+          if (!clean) {
+            throw new Error("Compaction model returned empty summary");
+          }
+          summaryText = clean;
+          mode = "llm";
+        } catch (err) {
+          fallbackReason = String(err?.message || err).slice(0, 200);
+          summaryText = buildExtractiveSummary(older, keepFiles);
+          mode = "extractive_fallback";
+        }
+      }
+
+      const compactedPair = [
+        {
+          role: "user",
+          content: `[Compacted conversation summary — ${older.length} earlier message(s) condensed]\n\n${summaryText}`,
+        },
+        {
+          role: "assistant",
+          content: "Understood. I have the compacted context from earlier turns and will continue from here.",
+        },
+      ];
+      const finalSession = await withSessionFileLock(id, async () => {
+        const fresh = (await loadSession(id)) || session;
+        fresh.messages = [...anchor, ...compactedPair, ...recent];
+        fresh.attached_files = keepFiles;
+        if (fresh.attached_stamps && typeof fresh.attached_stamps === "object") {
+          for (const stampKey of Object.keys(fresh.attached_stamps)) {
+            const normStampKey = String(stampKey).replace(/\\/g, "/").toLowerCase();
+            if (!keptFileKeys.has(normStampKey)) delete fresh.attached_stamps[stampKey];
+          }
+        }
+        fresh.updatedAt = new Date().toISOString();
+        sessions.set(id, fresh);
+        await persistSession(fresh);
+        return fresh;
+      });
+
+      const afterMessages = finalSession.messages.length;
+      const afterChars = finalSession.messages.reduce((acc, m) => acc + String(m?.content || "").length, 0);
+      const savedChars = Math.max(0, beforeChars - afterChars);
+      const summaryPreview =
+        summaryText.length > 300 ? `${summaryText.slice(0, 300)}...` : summaryText;
+
+      return {
+        compacted: true,
+        session_id: id,
+        mode,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        beforeMessages,
+        afterMessages,
+        beforeChars,
+        afterChars,
+        savedChars,
+        summaryPreview,
+        session: summarizeSession(finalSession),
+        _fullSession: finalSession,
+      };
+    },
+    { waitMs: SYNC_SESSION_LOCK_WAIT_MS, busyError: sessionBusyError }
+  );
+}
+
+async function clearSession(sessionId) {
+  return withSessionLock(sessionId, async () =>
+    withSessionFileLock(sessionId, async () => {
+      cancelKeepalive(validateSessionId(sessionId));
+      const existing = await loadSession(sessionId);
+      if (!existing) {
+        throw new Error(`Session not found: "${validateSessionId(sessionId)}"`);
+      }
+      existing.messages = [];
+      existing.attached_files = [];
+      existing.attached_stamps = {};
+      existing.cachedTokens = 0;
+      existing.updatedAt = new Date().toISOString();
+      sessions.set(existing.session_id, existing);
+      await persistSession(existing);
+      return existing;
+    })
+  );
 }
 
 async function deleteSession(sessionId) {
-  return withSessionLock(sessionId, async () => {
-    const id = validateSessionId(sessionId);
-    const hadMem = sessions.delete(id);
-    sessionDiskMtimes.delete(id);
-    const fp = sessionFilePath(id);
-    let hadDisk = false;
-    try {
-      await fsp.unlink(fp);
-      hadDisk = true;
-    } catch (err) {
-      if (err?.code !== "ENOENT") throw err;
-    }
-    return { session_id: id, deleted: hadMem || hadDisk };
-  });
+  return withSessionLock(sessionId, async () =>
+    withSessionFileLock(sessionId, async () => {
+      const id = validateSessionId(sessionId);
+      cancelKeepalive(id);
+      const hadMem = sessions.delete(id);
+      sessionDiskMtimes.delete(id);
+      const fp = sessionFilePath(id);
+      let hadDisk = false;
+      try {
+        await fsp.unlink(fp);
+        hadDisk = true;
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      return { session_id: id, deleted: hadMem || hadDisk };
+    })
+  );
 }
 
 function persistJob(job) {
@@ -466,65 +1046,81 @@ async function loadJob(jobId) {
   }
 }
 
-async function pruneJobs() {
+async function pruneJobs(opts = {}) {
   const now = Date.now();
-  for (const [id, job] of jobs) {
-    if (job.status !== "running" && job.finishedAt && now - Date.parse(job.finishedAt) > JOB_TTL_MS) {
-      jobs.delete(id);
-    }
+  const force = opts.force === true;
+  if (!force) {
+    if (jobsPruneInFlight) return jobsPruneInFlight;
+    if (lastJobsPruneAt > 0 && now - lastJobsPruneAt < AUTO_PRUNE_MIN_INTERVAL_MS) return;
   }
-  if (jobs.size > MAX_STORED_JOBS) {
-    let excess = jobs.size - MAX_STORED_JOBS;
+
+  const run = async () => {
     for (const [id, job] of jobs) {
-      if (excess <= 0) break;
-      if (job.status === "running") continue;
-      jobs.delete(id);
-      excess -= 1;
+      if (job.status !== "running" && job.finishedAt && now - Date.parse(job.finishedAt) > JOB_TTL_MS) {
+        jobs.delete(id);
+      }
     }
-  }
-  try {
-    const entries = await fsp.readdir(JOBS_DIR);
-    for (const name of entries) {
-      if (!name.endsWith(".json")) continue;
-      const fp = path.join(JOBS_DIR, name);
-      try {
-        const st = await fsp.stat(fp);
-        if (now - st.mtimeMs > JOB_TTL_MS) {
-          await fsp.unlink(fp).catch(() => {});
+    if (jobs.size > MAX_STORED_JOBS) {
+      let excess = jobs.size - MAX_STORED_JOBS;
+      for (const [id, job] of jobs) {
+        if (excess <= 0) break;
+        if (job.status === "running") continue;
+        jobs.delete(id);
+        excess -= 1;
+      }
+    }
+    try {
+      const entries = await fsp.readdir(JOBS_DIR);
+      for (const name of entries) {
+        if (!name.endsWith(".json")) continue;
+        const fp = path.join(JOBS_DIR, name);
+        try {
+          const st = await fsp.stat(fp);
+          if (now - st.mtimeMs > JOB_TTL_MS) {
+            await fsp.unlink(fp).catch(() => {});
+            diskJobCache.delete(name.slice(0, -5));
+          }
+        } catch {
+          // Ignore per-file stat errors
         }
-      } catch {
-        // Ignore per-file stat errors
       }
+    } catch {
+      // Directory may not exist yet
     }
-  } catch {
-    // Directory may not exist yet
-  }
-  try {
-    const entries = await fsp.readdir(OUTPUTS_DIR);
-    const files = [];
-    for (const name of entries) {
-      if (!name.endsWith(".md")) continue;
-      const fp = path.join(OUTPUTS_DIR, name);
-      try {
-        const st = await fsp.stat(fp);
-        if (now - st.mtimeMs > OUTPUT_TTL_MS) {
-          await fsp.unlink(fp).catch(() => {});
-        } else {
-          files.push({ fp, mtimeMs: st.mtimeMs });
+    try {
+      const entries = await fsp.readdir(OUTPUTS_DIR);
+      const files = [];
+      for (const name of entries) {
+        if (!name.endsWith(".md")) continue;
+        const fp = path.join(OUTPUTS_DIR, name);
+        try {
+          const st = await fsp.stat(fp);
+          if (now - st.mtimeMs > OUTPUT_TTL_MS) {
+            await fsp.unlink(fp).catch(() => {});
+          } else {
+            files.push({ fp, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // Ignore per-file stat errors
         }
-      } catch {
-        // Ignore per-file stat errors
       }
-    }
-    if (files.length > MAX_STORED_OUTPUTS) {
-      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      for (const f of files.slice(0, files.length - MAX_STORED_OUTPUTS)) {
-        await fsp.unlink(f.fp).catch(() => {});
+      if (files.length > MAX_STORED_OUTPUTS) {
+        files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const f of files.slice(0, files.length - MAX_STORED_OUTPUTS)) {
+          await fsp.unlink(f.fp).catch(() => {});
+        }
       }
+    } catch {
+      // Directory may not exist yet
     }
-  } catch {
-    // Directory may not exist yet
-  }
+    lastJobsPruneAt = Date.now();
+  };
+
+  if (force) return run();
+  jobsPruneInFlight = run().finally(() => {
+    jobsPruneInFlight = null;
+  });
+  return jobsPruneInFlight;
 }
 
 function getTools(config) {
@@ -559,7 +1155,7 @@ function getTools(config) {
     },
     reasoning_effort: {
       type: "string",
-      enum: ["low", "medium", "high", "xhigh"],
+      enum: ["low", "medium", "high", "xhigh", "max"],
       description: "Reasoning effort level (defaults to high).",
     },
     include_reasoning: {
@@ -585,6 +1181,11 @@ function getTools(config) {
       type: "boolean",
       description:
         "If true alongside session_id, start a fresh session (clearing prior history/attached_files and allowing a new system prompt).",
+    },
+    keep_warm: {
+      type: "boolean",
+      description:
+        "If true alongside session_id, schedule lightweight background keepalive pings to keep the provider's prefix cache warm between turns.",
     },
   };
 
@@ -702,19 +1303,19 @@ function getTools(config) {
     {
       name: "manage_external_session",
       description:
-        "Manage persistent prefix-cached external model chat sessions: list active sessions, get full history, clear messages/attachments (keeping model & fixed system prompt), delete a session, or send a message in a session.",
+        "Manage persistent prefix-cached external model chat sessions: list active sessions, get full history, clear messages/attachments (keeping model & fixed system prompt), delete a session, send a message, prune expired inactive sessions (default >24h), or compact older turns into a concise summary.",
       inputSchema: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["list", "get_history", "clear", "delete", "send"],
+            enum: ["list", "get_history", "clear", "delete", "send", "prune", "compact"],
             description:
-              "Action to perform: 'list', 'get_history', 'clear', 'delete', or 'send'.",
+              "Action to perform: 'list', 'get_history', 'clear', 'delete', 'send', 'prune', or 'compact'.",
           },
           session_id: {
             type: "string",
-            description: "Session ID (required for get_history, clear, delete, send).",
+            description: "Session ID (required for get_history, clear, delete, send, compact).",
           },
           prompt: {
             type: "string",
@@ -736,16 +1337,36 @@ function getTools(config) {
           },
           reasoning_effort: {
             type: "string",
-            enum: ["low", "medium", "high", "xhigh"],
+            enum: ["low", "medium", "high", "xhigh", "max"],
             description: "Optional reasoning effort (used when action is 'send').",
           },
           reset_session: {
             type: "boolean",
             description: "If true with action 'send', reset session before sending.",
           },
+          keep_warm: {
+            type: "boolean",
+            description:
+              "If true with action 'send', schedule lightweight background keepalive pings to keep the provider's prefix cache warm between turns.",
+          },
           inline: {
             type: "boolean",
             description: "If true with action 'send', disable spill-to-file.",
+          },
+          max_age_hours: {
+            type: "number",
+            description:
+              "Optional max inactive age in hours for action 'prune' (default: configured EXTERNAL_MODELS_SESSION_TTL_HOURS, 24).",
+          },
+          keep_turns: {
+            type: "integer",
+            description:
+              "Number of recent user+assistant turns to keep intact for action 'compact' (default 2, i.e. last 4 messages).",
+          },
+          local_only: {
+            type: "boolean",
+            description:
+              "If true with action 'compact', skip LLM summarization and use the fast local deterministic extractive summarizer.",
           },
         },
         required: ["action"],
@@ -891,6 +1512,33 @@ function getTools(config) {
       _meta: { ui: { visibility: ["app"] } },
     },
     {
+      name: "app_prune_sessions",
+      description: "App-only: remove inactive chat sessions older than max_age_hours (default 24h).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          max_age_hours: { type: "number", description: "Max inactive age in hours (default 24)." },
+        },
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "app_compact_session",
+      description: "App-only: compact older turns in a chat session into a concise summary (keeping recent turns intact).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          session_id: { type: "string" },
+          keep_turns: { type: "integer" },
+          local_only: { type: "boolean" },
+        },
+        required: ["session_id"],
+        additionalProperties: false,
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
       name: "app_send_session_message",
       description: "App-only: send a chat message in a persistent session from the UI panel.",
       inputSchema: {
@@ -900,7 +1548,7 @@ function getTools(config) {
           prompt: { type: "string" },
           model: { type: "string" },
           system: { type: "string" },
-          reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+          reasoning_effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"] },
           reset_session: { type: "boolean" },
         },
         required: ["session_id", "prompt"],
@@ -1201,8 +1849,16 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
     }
 
     let buf;
+    let postReadStamp = stamp;
     try {
-      buf = await fsp.readFile(item.filePath);
+      const fh = await fsp.open(item.filePath, "r");
+      try {
+        buf = await fh.readFile();
+        const fhStat = await fh.stat();
+        postReadStamp = fileStamp(fhStat) || stamp;
+      } finally {
+        await fh.close().catch(() => {});
+      }
     } catch (err) {
       if (item.fromWalk) {
         skipped.push({ path: item.filePath, reason: `read_error (${err?.code || err?.message})` });
@@ -1240,7 +1896,7 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
     }
     parts.push(block);
     newlyAttached.push(canonicalSpec);
-    if (stamp) stamps[fullFileKey] = stamp;
+    if (postReadStamp) stamps[fullFileKey] = postReadStamp;
     if (changedOnDisk) refreshedFiles.add(fullFileKey);
     attached.push({
       path: labelPath,
@@ -1411,6 +2067,25 @@ async function sleepAbortable(ms, signal) {
   });
 }
 
+function mergeUsageMonotonic(target, source) {
+  if (!source || typeof source !== "object") return target;
+  const out = target && typeof target === "object" ? { ...target } : {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "number" && Number.isFinite(v)) {
+      out[k] = typeof out[k] === "number" && Number.isFinite(out[k]) ? Math.max(out[k], v) : v;
+    } else if (typeof v === "object" && !Array.isArray(v)) {
+      out[k] = mergeUsageMonotonic(
+        out[k] && typeof out[k] === "object" && !Array.isArray(out[k]) ? out[k] : {},
+        v
+      );
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 async function readSseStream(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf8");
@@ -1420,6 +2095,7 @@ async function readSseStream(res) {
   let finishReason = null;
   let model = null;
   let usage = null;
+  let usageKind = null;
 
   const processLine = (rawLine) => {
     const line = rawLine.trim();
@@ -1449,16 +2125,24 @@ async function readSseStream(res) {
         throw sseErr;
       }
       if (chunk.model) model = chunk.model;
-      const chunkUsage =
-        chunk.usage && typeof chunk.usage === "object" && Object.keys(chunk.usage).length > 0
-          ? chunk.usage
-          : chunk.usageMetadata &&
-              typeof chunk.usageMetadata === "object" &&
-              Object.keys(chunk.usageMetadata).length > 0
-            ? chunk.usageMetadata
-            : null;
-      if (chunkUsage) {
-        usage = chunkUsage;
+      const hasUsage =
+        chunk.usage && typeof chunk.usage === "object" && Object.keys(chunk.usage).length > 0;
+      const hasMeta =
+        !hasUsage &&
+        chunk.usageMetadata &&
+        typeof chunk.usageMetadata === "object" &&
+        Object.keys(chunk.usageMetadata).length > 0;
+      if (hasUsage) {
+        usage =
+          usageKind === "usage"
+            ? mergeUsageMonotonic(usage, chunk.usage)
+            : mergeUsageMonotonic(null, chunk.usage);
+        usageKind = "usage";
+      } else if (hasMeta) {
+        if (usageKind !== "usage") {
+          usage = mergeUsageMonotonic(usage, chunk.usageMetadata);
+          usageKind = "usageMetadata";
+        }
       }
       const c = chunk.choices?.[0];
       if (c) {
@@ -1915,7 +2599,7 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
   // Enforce safe max_tokens floor for medium/high/xhigh reasoning so internal reasoning doesn't exhaust output budget.
   if (effectiveReasoningEffort && effectiveReasoningEffort !== "low") {
     const effortFloor =
-      effectiveReasoningEffort === "xhigh"
+      (effectiveReasoningEffort === "xhigh" || effectiveReasoningEffort === "max")
         ? 65536
         : effectiveReasoningEffort === "high"
           ? 32768
@@ -1935,7 +2619,7 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
     const headroom = entry.contextWindow - estPromptTokens - 2048;
     const clampedHeadroom = Math.max(256, headroom);
     if (effectiveMaxTokens > clampedHeadroom) {
-      effectiveMaxTokens = clampedHeadroom;
+      effectiveMaxTokens = Math.max(256, Math.floor(clampedHeadroom / 4096) * 4096);
     }
   }
 
@@ -1995,7 +2679,7 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
   if (
     /hexide\.fun/i.test(String(entry.baseUrl || "")) &&
     requestBytes > 20_000 &&
-    effectiveReasoningEffort === "xhigh"
+    (effectiveReasoningEffort === "xhigh" || effectiveReasoningEffort === "max")
   ) {
     warnings.push(
       "Large payload (>20 KB) with reasoning_effort=xhigh on hexide.fun risks Cloudflare 100s HTTP 524 TTFB timeouts; consider high/medium effort, smaller shards, or subq-savant-1.4."
@@ -2032,6 +2716,9 @@ async function prepareCall(args) {
 
   if (hasSessionId) {
     sessionId = validateSessionId(args.session_id);
+    if (args.dry_run !== true) {
+      cancelKeepalive(sessionId);
+    }
     if (!resetSession) {
       existing = await loadSession(sessionId);
     }
@@ -2136,7 +2823,175 @@ async function prepareCall(args) {
     fileMeta,
     plan,
     sessionMeta,
+    keepWarm: typeof args.keep_warm === "boolean" ? args.keep_warm : null,
   };
+}
+
+function buildSessionMessages(session) {
+  const msgs = [];
+  if (session?.system) {
+    msgs.push({ role: "system", content: session.system });
+  }
+  for (const m of session?.messages || []) {
+    if (m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string") {
+      msgs.push({ role: m.role, content: m.content });
+    }
+  }
+  return msgs;
+}
+
+function cancelKeepalive(sessionId) {
+  if (!sessionId) return;
+  const active = keepaliveTimers.get(sessionId);
+  if (active) {
+    clearTimeout(active.timer);
+    keepaliveTimers.delete(sessionId);
+  }
+}
+
+function cancelAllKeepalives() {
+  for (const [sid, active] of keepaliveTimers) {
+    clearTimeout(active.timer);
+    keepaliveTimers.delete(sid);
+  }
+}
+
+process.on("exit", cancelAllKeepalives);
+
+function scheduleKeepaliveStep(sessionId, modelKey, expectedUpdatedAt, remainingPings, token) {
+  if (remainingPings <= 0) return;
+  const timer = setTimeout(() => {
+    void runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainingPings, token);
+  }, KEEPALIVE_INTERVAL_MS);
+  timer.unref();
+  keepaliveTimers.set(sessionId, { timer, token });
+}
+
+async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainingPings, token) {
+  if (keepaliveTimers.get(sessionId)?.token !== token) return;
+  if (sessionLocks.has(sessionId)) {
+    if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+    return;
+  }
+  const fresh = await loadSession(sessionId).catch(() => null);
+  if (keepaliveTimers.get(sessionId)?.token !== token) return;
+  if (!fresh || fresh.updatedAt !== expectedUpdatedAt || !Array.isArray(fresh.messages) || fresh.messages.length < 2) {
+    keepaliveTimers.delete(sessionId);
+    return;
+  }
+  let config;
+  try {
+    config = loadConfig();
+  } catch {
+    keepaliveTimers.delete(sessionId);
+    return;
+  }
+  const resolvedModelKey = (fresh.model && config.models?.[fresh.model] ? fresh.model : modelKey) || "";
+  const entry = resolvedModelKey ? config.models?.[resolvedModelKey] : null;
+  if (
+    !entry ||
+    !entry.baseUrl ||
+    !entry.apiKey ||
+    !String(entry.apiKey).trim() ||
+    resolvedModelKey.endsWith("-free") ||
+    String(entry?.model || "").toLowerCase().endsWith("-free") ||
+    /eide\.pro/i.test(String(entry.baseUrl)) ||
+    entry.maxRequestBytes ||
+    keepaliveDead.has(providerKey(entry))
+  ) {
+    keepaliveTimers.delete(sessionId);
+    return;
+  }
+
+  const body = {
+    model: entry.model || resolvedModelKey,
+    messages: [...buildSessionMessages(fresh), { role: "user", content: "." }],
+    max_tokens: 1,
+    stream: false,
+  };
+  const baseUrl = entry.baseUrl.replace(/\/+$/, "");
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${entry.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(KEEPALIVE_TIMEOUT_MS),
+    });
+    const rawText = await res.text().catch(() => "");
+    if (!res.ok) {
+      if (KEEPALIVE_DEAD_STATUSES.has(res.status)) {
+        keepaliveDead.add(providerKey(entry));
+      }
+      if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+      return;
+    }
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      // ignore non-JSON ok body
+    }
+    const usageObj = data?.usage || data?.usageMetadata || null;
+    const norm = normalizeUsage(usageObj);
+    const { pricing } = resolvePricing(entry);
+    const { costUsd, tier } = computeCost(norm, pricing);
+    const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(1));
+    void recordUsage({
+      ts: new Date().toISOString(),
+      session: SESSION_ID,
+      source: "keepalive",
+      jobId: null,
+      model: resolvedModelKey,
+      upstreamModel: data?.model || entry.model || resolvedModelKey,
+      hasUsage: Boolean(norm),
+      promptTokens: norm?.promptTokens ?? 0,
+      cachedTokens: norm?.cachedTokens ?? 0,
+      completionTokens: norm?.completionTokens ?? 0,
+      reasoningTokens: norm?.reasoningTokens ?? 0,
+      costUsd,
+      tier,
+      finishReason: data?.choices?.[0]?.finish_reason ?? "?",
+      elapsedSec,
+    });
+  } catch {
+    if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+    return;
+  }
+
+  if (keepaliveTimers.get(sessionId)?.token !== token) return;
+  if (remainingPings > 1 && !sessionLocks.has(sessionId) && !keepaliveDead.has(providerKey(entry))) {
+    scheduleKeepaliveStep(sessionId, resolvedModelKey, expectedUpdatedAt, remainingPings - 1, token);
+  } else {
+    keepaliveTimers.delete(sessionId);
+  }
+}
+
+function armSessionKeepalive(session, prepared, callRes) {
+  if (!session || !session.session_id) return;
+  const sessionId = session.session_id;
+  cancelKeepalive(sessionId);
+  if (KEEPALIVE_MAX_PINGS <= 0) return;
+  if (callRes?._fallbackUsed) return;
+  if (!Array.isArray(session.messages) || session.messages.length < 2) return;
+
+  const modelKey = session.model || prepared?.modelKey || "";
+  const entry = (modelKey && prepared?.models?.[modelKey]) || prepared?.entry || null;
+  if (!entry || !entry.baseUrl || !entry.apiKey || !String(entry.apiKey).trim()) return;
+  if (prepared?.keepWarm === false) return;
+  const optedIn = prepared?.keepWarm === true || KEEPALIVE_ENABLED || entry.keepWarm === true;
+  if (!optedIn) return;
+  if (modelKey.endsWith("-free") || /eide\.pro/i.test(String(entry.baseUrl)) || entry.maxRequestBytes) return;
+  if (keepaliveDead.has(providerKey(entry))) return;
+
+  const estPromptTokens = estimateTokens(buildSessionMessages(session).map((m) => m.content).join("\n"));
+  if (estPromptTokens < KEEPALIVE_MIN_PROMPT_TOKENS) return;
+
+  const token = Symbol("keepalive");
+  scheduleKeepaliveStep(sessionId, modelKey, session.updatedAt, KEEPALIVE_MAX_PINGS, token);
 }
 
 async function commitSessionTurn(prepared, callRes) {
@@ -2144,50 +2999,63 @@ async function commitSessionTurn(prepared, callRes) {
   const now = new Date().toISOString();
   const { session_id, reset, effectiveSystem, userContent, newlyAttached, stamps, refreshedFiles } = prepared.sessionMeta;
   const cleanAssistant = stripReasoningBlocks(callRes?._assistantContent ?? "");
-  let session = reset ? null : await loadSession(session_id);
   // Avoid poisoning session history with an empty assistant turn (e.g. reasoning exhausted max_tokens).
   if (!cleanAssistant) {
-    return session;
+    return reset ? null : await loadSession(session_id);
   }
-  const actualModel = callRes?._actualModel || callRes?._usage?.model || prepared.modelKey;
-  if (!session) {
-    session = {
-      session_id,
-      model: actualModel,
-      system: effectiveSystem ?? null,
-      messages: [],
-      attached_files: [],
-      attached_stamps: {},
-      cachedTokens: 0,
-      createdAt: now,
-      updatedAt: now,
-    };
-  } else if (prepared.explicitModel || callRes?._providerDeadFallback) {
-    session.model = actualModel;
-  }
-  session.messages.push({ role: "user", content: userContent });
-  session.messages.push({ role: "assistant", content: cleanAssistant });
-  // Files re-sent because they changed on disk: drop their stale specs so old ranges are not treated as current.
-  const refreshed = new Set(refreshedFiles || []);
-  if (refreshed.size > 0) {
-    session.attached_files = session.attached_files.filter(
-      (s) => !refreshed.has(parseFileSpec(String(s).replace(/\\/g, "/")).filePath.toLowerCase())
-    );
-  }
-  session.attached_stamps = { ...(session.attached_stamps || {}), ...(stamps || {}) };
-  const existingKeys = new Set(session.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
-  for (const fileEntry of newlyAttached) {
-    const normEntry = String(fileEntry).replace(/\\/g, "/");
-    if (!existingKeys.has(normEntry.toLowerCase())) {
-      session.attached_files.push(normEntry);
-      existingKeys.add(normEntry.toLowerCase());
+  const aliasCandidate = callRes?._actualModel;
+  const actualModel =
+    aliasCandidate && prepared.models?.[aliasCandidate] ? aliasCandidate : prepared.modelKey;
+  const upstreamModel =
+    callRes?._usage?.upstreamModel || prepared.models?.[actualModel]?.model || actualModel;
+
+  const committed = await withSessionFileLock(session_id, async () => {
+    let session = reset ? null : await loadSession(session_id);
+    if (!session) {
+      session = {
+        session_id,
+        model: actualModel,
+        upstreamModel,
+        system: effectiveSystem ?? null,
+        messages: [],
+        attached_files: [],
+        attached_stamps: {},
+        cachedTokens: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+    } else if (prepared.explicitModel || callRes?._providerDeadFallback) {
+      session.model = actualModel;
+      session.upstreamModel = upstreamModel;
+    } else if (upstreamModel) {
+      session.upstreamModel = upstreamModel;
     }
-  }
-  session.cachedTokens = (Number(session.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
-  session.updatedAt = now;
-  sessions.set(session_id, session);
-  await persistSession(session);
-  return session;
+    session.messages.push({ role: "user", content: userContent });
+    session.messages.push({ role: "assistant", content: cleanAssistant });
+    // Files re-sent because they changed on disk: drop their stale specs so old ranges are not treated as current.
+    const refreshed = new Set(refreshedFiles || []);
+    if (refreshed.size > 0) {
+      session.attached_files = session.attached_files.filter(
+        (s) => !refreshed.has(parseFileSpec(String(s).replace(/\\/g, "/")).filePath.toLowerCase())
+      );
+    }
+    session.attached_stamps = { ...(session.attached_stamps || {}), ...(stamps || {}) };
+    const existingKeys = new Set(session.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
+    for (const fileEntry of newlyAttached) {
+      const normEntry = String(fileEntry).replace(/\\/g, "/");
+      if (!existingKeys.has(normEntry.toLowerCase())) {
+        session.attached_files.push(normEntry);
+        existingKeys.add(normEntry.toLowerCase());
+      }
+    }
+    session.cachedTokens = (Number(session.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
+    session.updatedAt = now;
+    sessions.set(session_id, session);
+    await persistSession(session);
+    return session;
+  });
+  armSessionKeepalive(committed, prepared, callRes);
+  return committed;
 }
 
 function formatDryRunReport(prepared) {
@@ -2268,8 +3136,15 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
     body.stream_options &&
     /stream_options|include_usage/i.test(String(result.rawText || ""))
   ) {
-    delete body.stream_options;
-    serialized = JSON.stringify(body);
+    const retryBody = {
+      model: body.model,
+      messages: body.messages,
+      max_tokens: body.max_tokens,
+      stream: body.stream,
+    };
+    if (body.reasoning_effort !== undefined) retryBody.reasoning_effort = body.reasoning_effort;
+    if (body.temperature !== undefined) retryBody.temperature = body.temperature;
+    serialized = JSON.stringify(retryBody);
     finalResult = await fetchWithRetries(`${baseUrl}/chat/completions`, { ...fetchOpts, body: serialized }, retryOpts);
   }
   return finishInvoke(finalResult, { entry, modelKey, startedAt, effectiveMaxTokens, ctx });
@@ -2736,28 +3611,41 @@ async function listJobsForUi(limit = 50) {
   for (const [id, j] of jobs) {
     merged.set(id, j);
   }
+  const onDisk = new Set();
   try {
     const entries = await fsp.readdir(JOBS_DIR);
     for (const name of entries) {
       if (!name.endsWith(".json")) continue;
       const id = name.slice(0, -5);
+      onDisk.add(id);
       if (merged.has(id)) continue;
+      const fp = path.join(JOBS_DIR, name);
       try {
-        const raw = await fsp.readFile(path.join(JOBS_DIR, name), "utf8");
+        const st = await fsp.stat(fp);
+        const cached = diskJobCache.get(id);
+        if (cached && cached.mtimeMs === st.mtimeMs) {
+          merged.set(id, cached.job);
+          continue;
+        }
+        const raw = await fsp.readFile(fp, "utf8");
         const parsed = JSON.parse(raw);
         if (parsed && parsed.id) {
           if (parsed.status === "running") {
             parsed.status = "error";
             parsed.error = parsed.error || "Server restarted before background task completed";
           }
+          diskJobCache.set(id, { mtimeMs: st.mtimeMs, job: parsed });
           merged.set(parsed.id, parsed);
         }
       } catch {
-        // skip unreadable job file
+        diskJobCache.delete(id);
       }
     }
   } catch {
     // JOBS_DIR may not exist yet
+  }
+  for (const id of [...diskJobCache.keys()]) {
+    if (!onDisk.has(id)) diskJobCache.delete(id);
   }
   const now = Date.now();
   const allJobs = [...merged.values()];
@@ -2946,10 +3834,44 @@ async function handleRequest(msg) {
 
       if (name === "app_delete_session") {
         const res = await deleteSession(args.session_id);
-        const list = (await loadAllSessions()).map(summarizeSession);
+        const list = (await loadAllSessions({ skipAutoPrune: true })).map(summarizeSession);
         sendResult(id, {
           content: [{ type: "text", text: res.deleted ? `Deleted session "${res.session_id}"` : `Session "${res.session_id}" not found` }],
           structuredContent: { ...res, sessions: list },
+        });
+        return;
+      }
+
+      if (name === "app_prune_sessions") {
+        const fallbackHours = SESSION_TTL_HOURS > 0 ? SESSION_TTL_HOURS : DEFAULT_SESSION_TTL_HOURS;
+        const maxAgeHours = parseMaxAgeHours(args.max_age_hours, fallbackHours);
+        const ttlMs = maxAgeHours > 0 ? Math.round(maxAgeHours * 60 * 60 * 1000) : 0;
+        const res = await pruneExpiredSessions(ttlMs, { force: true });
+        const list = (await loadAllSessions({ skipAutoPrune: true })).map(summarizeSession);
+        const summaryText =
+          res.prunedCount > 0
+            ? `Pruned ${res.prunedCount} session(s) older than ${res.ttlHours}h`
+            : `No inactive sessions older than ${res.ttlHours}h`;
+        sendResult(id, {
+          content: [{ type: "text", text: summaryText }],
+          structuredContent: { ...res, sessions: list },
+        });
+        return;
+      }
+
+      if (name === "app_compact_session") {
+        const res = await compactSession(args.session_id, {
+          keepTurns: args.keep_turns,
+          localOnly: args.local_only === true,
+        });
+        const { _fullSession, ...publicRes } = res;
+        const list = (await loadAllSessions({ skipAutoPrune: true })).map(summarizeSession);
+        const text = publicRes.compacted
+          ? `Compacted "${publicRes.session_id}" (${publicRes.beforeMessages} -> ${publicRes.afterMessages} msgs, saved ${publicRes.savedChars} chars via ${publicRes.mode})`
+          : publicRes.reason || "Session is already compact";
+        sendResult(id, {
+          content: [{ type: "text", text }],
+          structuredContent: { ...publicRes, session: _fullSession, sessions: list },
         });
         return;
       }
@@ -2989,7 +3911,14 @@ async function handleRequest(msg) {
       if (name === "manage_external_session") {
         const action = String(args.action || "").trim();
         if (action === "list") {
-          const list = (await loadAllSessions()).map(summarizeSession);
+          const list = (await loadAllSessions()).map((s) => {
+            const sum = summarizeSession(s);
+            if (typeof sum.system === "string" && sum.system.length > 160) {
+              sum.system = `${sum.system.slice(0, 159)}…`;
+            }
+            sum.attachedFilesCount = Array.isArray(s?.attached_files) ? s.attached_files.length : 0;
+            return sum;
+          });
           sendResult(id, {
             content: [{ type: "text", text: JSON.stringify(list, null, 2) }],
             structuredContent: { sessions: list },
@@ -3002,9 +3931,16 @@ async function handleRequest(msg) {
           if (!session) {
             throw new Error(`Session not found: "${sid}"`);
           }
+          const slim = {
+            ...session,
+            messages: (session.messages || []).map((m) => ({
+              ...m,
+              content: stripAttachedFileBlocksForSummary(m?.content),
+            })),
+          };
           sendResult(id, {
-            content: [{ type: "text", text: JSON.stringify(session, null, 2) }],
-            structuredContent: { session },
+            content: [{ type: "text", text: JSON.stringify(slim, null, 2) }],
+            structuredContent: { session: slim },
           });
           return;
         }
@@ -3025,6 +3961,29 @@ async function handleRequest(msg) {
           });
           return;
         }
+        if (action === "prune") {
+          const fallbackHours = SESSION_TTL_HOURS > 0 ? SESSION_TTL_HOURS : DEFAULT_SESSION_TTL_HOURS;
+          const maxAgeHours = parseMaxAgeHours(args.max_age_hours, fallbackHours);
+          const ttlMs = maxAgeHours > 0 ? Math.round(maxAgeHours * 60 * 60 * 1000) : 0;
+          const res = await pruneExpiredSessions(ttlMs, { force: true });
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+            structuredContent: res,
+          });
+          return;
+        }
+        if (action === "compact") {
+          const res = await compactSession(args.session_id, {
+            keepTurns: args.keep_turns,
+            localOnly: args.local_only === true,
+          });
+          const { _fullSession, ...publicRes } = res;
+          sendResult(id, {
+            content: [{ type: "text", text: JSON.stringify(publicRes, null, 2) }],
+            structuredContent: publicRes,
+          });
+          return;
+        }
         if (action === "send") {
           const sid = validateSessionId(args.session_id);
           const prompt = typeof args.prompt === "string" ? args.prompt : "";
@@ -3040,6 +3999,7 @@ async function handleRequest(msg) {
               ...(Array.isArray(args.file_paths) ? { file_paths: args.file_paths } : {}),
               ...(args.reasoning_effort ? { reasoning_effort: args.reasoning_effort } : {}),
               ...(args.reset_session === true ? { reset_session: true } : {}),
+              ...(typeof args.keep_warm === "boolean" ? { keep_warm: args.keep_warm } : {}),
               ...(args.inline === true ? { inline: true } : {}),
             },
             { source: "session_send" }
@@ -3139,6 +4099,7 @@ async function handleRequest(msg) {
           else if (parts.length === 1) entry.fallbackModel = parts[0];
         }
         if (prev.streamUsage === false) entry.streamUsage = false;
+        if (prev.keepWarm === true) entry.keepWarm = true;
         if (args.pricing === undefined) {
           if (prev.pricing !== undefined) entry.pricing = prev.pricing;
         } else if (args.pricing !== null && args.pricing !== "") {
@@ -3430,15 +4391,27 @@ async function handleRequest(msg) {
   }
 }
 
-export { DEFAULT_START_WAIT_SECONDS, fetchWithRetries, getAsyncDispatcher };
+export {
+  DEFAULT_START_WAIT_SECONDS,
+  SESSION_TTL_HOURS,
+  buildExtractiveSummary,
+  fetchWithRetries,
+  getAsyncDispatcher,
+  pruneExpiredSessions,
+};
 
 const isMain =
   Boolean(process.argv[1]) &&
   path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
 
 if (isMain) {
-  void pruneJobs();
+  void pruneJobs({ force: true });
   void loadAllSessions();
+  const periodicPruneTimer = setInterval(() => {
+    void maybeAutoPruneSessions();
+    void pruneJobs();
+  }, 15 * 60 * 1000);
+  periodicPruneTimer.unref();
   usageWriteChain = usageWriteChain.then(compactUsageFile).catch(() => {});
   const rl = readline.createInterface({
     input: process.stdin,

@@ -117,6 +117,8 @@ describe("external-models MCP server (P1–P5)", () => {
           url: req.url,
           model: parsed.model,
           hasStreamOpts: Boolean(parsed.stream_options),
+          stream: parsed.stream,
+          max_tokens: parsed.max_tokens,
           messages: parsed.messages || [],
         });
         const promptText = String(parsed.messages?.[parsed.messages.length - 1]?.content || "");
@@ -236,6 +238,34 @@ describe("external-models MCP server (P1–P5)", () => {
           return;
         }
 
+        // Simulate multi-chunk SSE usage where final chunk zeroes prompt/cached tokens
+        if (promptText.includes("__SPLIT_SSE_USAGE__")) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              model: "upstream-provider-model-v9",
+              choices: [{ delta: { content: "Split usage " } }],
+              usage: {
+                prompt_tokens: 5000,
+                completion_tokens: 10,
+                prompt_tokens_details: { cached_tokens: 4000 },
+              },
+            })}\n\n`
+          );
+          res.end(
+            `data: ${JSON.stringify({
+              model: "upstream-provider-model-v9",
+              choices: [{ delta: { content: "merged." }, finish_reason: "stop" }],
+              usage: {
+                prompt_tokens: 0,
+                completion_tokens: 120,
+                prompt_tokens_details: { cached_tokens: 0 },
+              },
+            })}\n\n`
+          );
+          return;
+        }
+
         // Simulate missing usage response
         if (promptText.includes("__NO_USAGE__")) {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -329,10 +359,33 @@ describe("external-models MCP server (P1–P5)", () => {
           );
           res.end("data: [DONE]\n");
           return;
+        } else if (promptText.includes("Compact these ") && promptText.includes("earlier messages into a concise memory summary")) {
+          reply = "- Decision: keep auth middleware stateless\n- File finding: src/app.ts exports x=42\n- Open: add rate limiter";
         }
         if (parsed.model === "neon-403-primary" && promptText.includes("__FORCE_403_ET4105__")) {
           res.writeHead(403, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: { code: "ET-4105", message: "Forbidden ET-4105 on hexide" } }));
+          return;
+        }
+
+        if (parsed.stream === false) {
+          if (parsed.model === "keepalive-400-model" && promptText === ".") {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "max_tokens=1 rejected by provider" } }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              model: parsed.model,
+              choices: [{ message: { role: "assistant", content: "." }, finish_reason: "length" }],
+              usage: {
+                prompt_tokens: 1500,
+                completion_tokens: 1,
+                prompt_tokens_details: { cached_tokens: 1400 },
+              },
+            })
+          );
           return;
         }
 
@@ -1709,5 +1762,500 @@ describe("external-models MCP server (P1–P5)", () => {
     assert.doesNotThrow(() => new Function(scriptMatch[1]));
     assert.match(html, /chat-prefix-details/);
     assert.match(html, /\.committed===!1|\.committed === false/);
+  });
+
+  it("P12: Session TTL auto-cleanup (>24h), active-lock skip, prune/app_prune_sessions, and session compaction (LLM, fallback, local_only, no-op)", async () => {
+    const appTsPath = path.join(fixturesDir, "src", "app.ts");
+    const ttlSessionsDir = path.join(tmpDir, "sessions-p12-ttl");
+    await fsp.mkdir(ttlSessionsDir, { recursive: true });
+
+    // 1. Schemas expose prune/compact actions and app_prune_sessions / app_compact_session
+    const toolsRes = await client.request("tools/list");
+    const toolsByName = Object.fromEntries(toolsRes.result.tools.map((t) => [t.name, t]));
+    const mgmtActions = toolsByName.manage_external_session.inputSchema.properties.action.enum;
+    assert.ok(mgmtActions.includes("prune"));
+    assert.ok(mgmtActions.includes("compact"));
+    assert.ok(toolsByName.manage_external_session.inputSchema.properties.max_age_hours);
+    assert.ok(toolsByName.manage_external_session.inputSchema.properties.keep_turns);
+    assert.ok(toolsByName.manage_external_session.inputSchema.properties.local_only);
+    assert.ok(toolsByName.app_prune_sessions);
+    assert.ok(toolsByName.app_compact_session);
+
+    const writeFakeSession = async (dir, id, ageHours, overrides = {}) => {
+      const ts = new Date(Date.now() - ageHours * 60 * 60 * 1000).toISOString();
+      const rec = {
+        session_id: id,
+        model: "gpt-6.2-sol",
+        system: "Fixed system",
+        messages: [
+          { role: "user", content: `Prompt for ${id}` },
+          { role: "assistant", content: `Reply for ${id}` },
+        ],
+        attached_files: [],
+        attached_stamps: {},
+        cachedTokens: 0,
+        createdAt: ts,
+        updatedAt: ts,
+        ...overrides,
+      };
+      const fp = path.join(dir, `${id}.json`);
+      await fsp.writeFile(fp, JSON.stringify(rec, null, 2) + "\n", "utf8");
+      return fp;
+    };
+
+    // 2. Startup auto-prune (>24h removed from memory & disk, <24h preserved)
+    const stale26Path = await writeFakeSession(ttlSessionsDir, "stale-26h", 26);
+    const fresh2Path = await writeFakeSession(ttlSessionsDir, "fresh-2h", 2);
+    const ttlClient = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: usageFile,
+      EXTERNAL_MODELS_SESSIONS_DIR: ttlSessionsDir,
+    });
+    try {
+      const listRes = await ttlClient.callTool("manage_external_session", { action: "list" });
+      assert.ok(!listRes.result.isError);
+      const ids = listRes.result.structuredContent.sessions.map((s) => s.session_id);
+      assert.ok(!ids.includes("stale-26h"), "Session >24h must be auto-pruned on startup/list");
+      assert.ok(ids.includes("fresh-2h"), "Session <24h must be preserved");
+      assert.equal(fs.existsSync(stale26Path), false, "Pruned session JSON must be deleted from disk");
+      assert.equal(fs.existsSync(fresh2Path), true, "Fresh session JSON must remain on disk");
+    } finally {
+      await ttlClient.close();
+    }
+
+    // 3. EXTERNAL_MODELS_SESSION_TTL_HOURS=0 disables auto-prune; manual prune still works; active/locked session skipped
+    const staleDisabledPath = await writeFakeSession(ttlSessionsDir, "stale-disabled", 48);
+    const staleUiPath = await writeFakeSession(ttlSessionsDir, "stale-ui", 30);
+    const staleActivePath = await writeFakeSession(ttlSessionsDir, "stale-active", 30);
+
+    const noAutoClient = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: usageFile,
+      EXTERNAL_MODELS_SESSIONS_DIR: ttlSessionsDir,
+      EXTERNAL_MODELS_SESSION_TTL_HOURS: "0",
+    });
+    try {
+      const listDisabled = await noAutoClient.callTool("manage_external_session", { action: "list" });
+      const idsDisabled = listDisabled.result.structuredContent.sessions.map((s) => s.session_id);
+      assert.ok(idsDisabled.includes("stale-disabled"), "TTL=0 must disable auto-prune");
+      assert.ok(idsDisabled.includes("stale-ui"));
+      assert.ok(idsDisabled.includes("stale-active"));
+
+      // Hold active lock/job on stale-active while running app_prune_sessions
+      const slowStart = await noAutoClient.callTool("start_external_task", {
+        session_id: "stale-active",
+        model: "gpt-6.2-sol",
+        prompt: "__SLOW__ keep alive during prune",
+        wait_seconds: 0,
+      });
+      const slowJob = JSON.parse(slowStart.result.content[0].text);
+      assert.equal(slowJob.status, "running");
+
+      const uiPrune = await noAutoClient.callTool("app_prune_sessions", {});
+      assert.ok(!uiPrune.result.isError);
+      const pSc = uiPrune.result.structuredContent;
+      assert.equal(pSc.prunedCount, 2);
+      assert.ok(pSc.prunedIds.includes("stale-disabled"));
+      assert.ok(pSc.prunedIds.includes("stale-ui"));
+      assert.ok(!pSc.prunedIds.includes("stale-active"), "Active/locked session must not be pruned");
+      assert.ok(pSc.skippedActive >= 1, "Active session must be counted in skippedActive");
+      assert.equal(fs.existsSync(staleDisabledPath), false);
+      assert.equal(fs.existsSync(staleUiPath), false);
+      assert.equal(fs.existsSync(staleActivePath), true);
+
+      // Finish slow job cleanly
+      const slowDone = await noAutoClient.callTool("get_external_task", {
+        job_id: slowJob.job_id,
+        wait_seconds: 10,
+      });
+      assert.ok(!slowDone.result.isError);
+
+      // Custom max_age_hours: 1 prunes fresh-2h (2h old > 1h) via manage_external_session
+      const customPrune = await noAutoClient.callTool("manage_external_session", {
+        action: "prune",
+        max_age_hours: 1,
+      });
+      assert.ok(!customPrune.result.isError);
+      assert.ok(customPrune.result.structuredContent.prunedIds.includes("fresh-2h"));
+      assert.equal(fs.existsSync(fresh2Path), false);
+    } finally {
+      await noAutoClient.close();
+    }
+
+    // 4. Session compaction: short-session no-op, LLM summary path, keep_turns, attached_files preserved, disk persistence
+    const sessionsDir = path.join(path.dirname(usageFile), "sessions");
+    const longDetail = "Detailed architectural investigation notes about auth middleware and token caching. ".repeat(18);
+
+    // Build 2 turns (4 messages) -> compact should be no-op with default keep_turns=2
+    const c1 = await client.callTool("ask_external_model", {
+      session_id: "p12-compact-llm",
+      model: "gpt-6.2-sol",
+      system: "Fixed auditor system",
+      file_paths: [appTsPath],
+      prompt: `Turn 1: ${longDetail}`,
+    });
+    assert.ok(!c1.result.isError);
+    const c2 = await client.callTool("ask_external_model", {
+      session_id: "p12-compact-llm",
+      prompt: `Turn 2: ${longDetail}`,
+    });
+    assert.ok(!c2.result.isError);
+
+    const noopCompact = await client.callTool("manage_external_session", {
+      action: "compact",
+      session_id: "p12-compact-llm",
+    });
+    assert.ok(!noopCompact.result.isError);
+    assert.equal(noopCompact.result.structuredContent.compacted, false);
+    assert.equal(noopCompact.result.structuredContent.reason, "Session is already compact");
+    assert.equal(noopCompact.result.structuredContent.beforeMessages, 4);
+    assert.equal(noopCompact.result.structuredContent.afterMessages, 4);
+
+    // Add Turns 3 & 4 (total 8 messages) -> compact with keep_turns=2 (LLM path)
+    await client.callTool("ask_external_model", {
+      session_id: "p12-compact-llm",
+      prompt: "Turn 3 recent question alpha",
+    });
+    await client.callTool("ask_external_model", {
+      session_id: "p12-compact-llm",
+      prompt: "Turn 4 recent question beta",
+    });
+
+    const llmCompact = await client.callTool("manage_external_session", {
+      action: "compact",
+      session_id: "p12-compact-llm",
+      keep_turns: 2,
+    });
+    assert.ok(!llmCompact.result.isError, llmCompact.result.content[0].text);
+    const lc = llmCompact.result.structuredContent;
+    assert.equal(lc.compacted, true);
+    assert.equal(lc.mode, "llm");
+    assert.equal(lc.beforeMessages, 8);
+    assert.equal(lc.afterMessages, 8);
+    assert.ok(lc.savedChars > 1000, `Expected significant char savings, got ${lc.savedChars}`);
+    assert.match(lc.summaryPreview, /auth middleware stateless/);
+
+    // Verify disk persistence, untouched system, immutable file-bearing anchor at [0..1], summary at [2..3], and last 2 turns intact
+    const compactDiskPath = path.join(sessionsDir, "p12-compact-llm.json");
+    const compactDisk = JSON.parse(await fsp.readFile(compactDiskPath, "utf8"));
+    assert.equal(compactDisk.system, "Fixed auditor system");
+    assert.equal(compactDisk.messages.length, 8);
+    assert.equal(compactDisk.messages[0].role, "user");
+    assert.match(compactDisk.messages[0].content, /=== FILE:/);
+    assert.match(compactDisk.messages[0].content, /export const x = 42/);
+    assert.equal(compactDisk.messages[2].role, "user");
+    assert.match(compactDisk.messages[2].content, /^\[Compacted conversation summary/);
+    assert.match(compactDisk.messages[2].content, /auth middleware stateless/);
+    assert.equal(compactDisk.messages[3].role, "assistant");
+    assert.equal(compactDisk.messages[4].content, "Turn 3 recent question alpha");
+    assert.equal(compactDisk.messages[6].content, "Turn 4 recent question beta");
+    assert.equal(compactDisk.attached_files.length, 1);
+    assert.equal(Object.keys(compactDisk.attached_stamps).length, 1);
+
+    // Follow-up turn re-passing same file_paths MUST dedup since it remains in the immutable anchor
+    const hitsBeforeFollowup = mockHits.length;
+    const followup = await client.callTool("ask_external_model", {
+      session_id: "p12-compact-llm",
+      file_paths: [appTsPath],
+      prompt: "Turn 5 after compaction",
+    });
+    assert.ok(!followup.result.isError);
+    const followupMsgs = mockHits[hitsBeforeFollowup].messages;
+    assert.doesNotMatch(
+      followupMsgs[followupMsgs.length - 1].content,
+      /export const x = 42/,
+      "Anchor file must stay deduplicated on follow-up turn"
+    );
+
+    // 5. Automatic deterministic extractive fallback when model fails (broken-model returns 500)
+    await writeFakeSession(sessionsDir, "p12-compact-fallback", 0.1, {
+      model: "broken-model",
+      system: "Fallback sys",
+      attached_files: [appTsPath.replace(/\\/g, "/")],
+      messages: [
+        { role: "user", content: `Old turn 1: ${longDetail}` },
+        { role: "assistant", content: `Old answer 1: ${longDetail}` },
+        { role: "user", content: `Old turn 2: ${longDetail}` },
+        { role: "assistant", content: `Old answer 2: ${longDetail}` },
+        { role: "user", content: "Recent turn 3 question" },
+        { role: "assistant", content: "Recent turn 3 answer" },
+      ],
+    });
+    const fbCompact = await client.callTool("manage_external_session", {
+      action: "compact",
+      session_id: "p12-compact-fallback",
+      keep_turns: 1,
+    });
+    assert.ok(!fbCompact.result.isError, fbCompact.result.content[0].text);
+    const fb = fbCompact.result.structuredContent;
+    assert.equal(fb.compacted, true);
+    assert.equal(fb.mode, "extractive_fallback");
+    assert.ok(fb.fallbackReason);
+    assert.equal(fb.beforeMessages, 6);
+    assert.equal(fb.afterMessages, 4);
+    assert.ok(fb.savedChars > 1000);
+    const fbDisk = JSON.parse(await fsp.readFile(path.join(sessionsDir, "p12-compact-fallback.json"), "utf8"));
+    assert.equal(fbDisk.system, "Fallback sys");
+    assert.equal(fbDisk.messages.length, 4);
+    assert.equal(fbDisk.messages[2].content, "Recent turn 3 question");
+    assert.equal(fbDisk.attached_files.length, 0);
+
+    // 6. app_compact_session with local_only: true makes 0 LLM calls and returns full session + sessions list
+    const hitsBeforeLocal = mockHits.length;
+    const localCompact = await client.callTool("app_compact_session", {
+      session_id: "p12-compact-llm",
+      keep_turns: 1,
+      local_only: true,
+    });
+    assert.ok(!localCompact.result.isError);
+    assert.equal(mockHits.length, hitsBeforeLocal, "local_only: true must not call any external model");
+    assert.equal(localCompact.result.structuredContent.compacted, true);
+    assert.equal(localCompact.result.structuredContent.mode, "local");
+    assert.equal(localCompact.result.structuredContent.afterMessages, 6);
+    assert.equal(localCompact.result.structuredContent.session.messages.length, 6);
+    assert.ok(Array.isArray(localCompact.result.structuredContent.sessions));
+
+    // Cleanup sessions created in P12
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p12-compact-llm" });
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p12-compact-fallback" });
+
+    // 7. Built panel.html includes Prune >24h and Compact buttons and parses cleanly
+    const html = await fsp.readFile(path.join(ROOT, "dist", "panel.html"), "utf8");
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+    assert.ok(scriptMatch && scriptMatch[1].length > 1000);
+    assert.doesNotThrow(() => new Function(scriptMatch[1]));
+    assert.match(html, /btn-chat-prune/);
+    assert.match(html, /app_prune_sessions/);
+    assert.match(html, /btn-chat-compact/);
+    assert.match(html, /app_compact_session/);
+  });
+
+  it("P13: alias-only session.model + upstreamModel, monotonic SSE usage merge, and quantized max_tokens", async () => {
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+    await client.callTool("app_save_model", {
+      alias: "glm-5.4-niceai",
+      model: "glm-5.4-upstream",
+      baseUrl,
+      apiKey: "k-nice",
+      contextWindow: 30000,
+    });
+
+    // 1. Multi-chunk SSE usage monotonic max-merge + alias-only session.model
+    const res1 = await client.callTool("ask_external_model", {
+      session_id: "p13-alias-sse",
+      model: "glm-5.4-niceai",
+      prompt: "__SPLIT_SSE_USAGE__ test",
+    });
+    assert.ok(!res1.result.isError, res1.result.content[0].text);
+    const sessionsDir = path.join(path.dirname(usageFile), "sessions");
+    const disk = JSON.parse(await fsp.readFile(path.join(sessionsDir, "p13-alias-sse.json"), "utf8"));
+    assert.equal(disk.model, "glm-5.4-niceai", "session.model must store alias, not upstream model");
+    assert.equal(disk.upstreamModel, "upstream-provider-model-v9");
+    assert.equal(disk.cachedTokens, 4000, "monotonic SSE max-merge must preserve early cached_tokens");
+
+    // 2. Legacy session with upstream model string maps back to alias in normalizeSessionRecord
+    await fsp.writeFile(
+      path.join(sessionsDir, "p13-legacy-upstream.json"),
+      JSON.stringify({
+        session_id: "p13-legacy-upstream",
+        model: "glm-5.4-upstream",
+        system: null,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+        ],
+        attached_files: [],
+        attached_stamps: {},
+        cachedTokens: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      })
+    );
+    const hist = await client.callTool("manage_external_session", {
+      action: "get_history",
+      session_id: "p13-legacy-upstream",
+    });
+    assert.ok(!hist.result.isError);
+    assert.equal(hist.result.structuredContent.session.model, "glm-5.4-niceai");
+
+    // 3. Quantized max_tokens when headroom-clamped (multiple of 4096)
+    const q1 = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "glm-5.4-niceai",
+          prompt: "word ".repeat(200),
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    const q2 = JSON.parse(
+      (
+        await client.callTool("ask_external_model", {
+          model: "glm-5.4-niceai",
+          prompt: "word ".repeat(400),
+          dry_run: true,
+        })
+      ).result.content[0].text
+    );
+    assert.equal(q1.effective_max_tokens % 4096, 0);
+    assert.equal(q1.effective_max_tokens, q2.effective_max_tokens, "Quantized max_tokens should stay stable within 4096 bucket");
+
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p13-alias-sse" });
+    await client.callTool("manage_external_session", { action: "delete", session_id: "p13-legacy-upstream" });
+  });
+
+  it("P14: Background TTL keepalive (keep_warm: true, source: 'keepalive', 400 -> keepaliveDead, cancel on new turn)", async () => {
+    const kaTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-models-ka-"));
+    const kaUsageFile = path.join(kaTmp, "usage.jsonl");
+    const kaSessionsDir = path.join(kaTmp, "sessions");
+    const kaConfigPath = path.join(kaTmp, "gateways.json");
+    const baseUrl = `http://127.0.0.1:${mockPort}/v1`;
+    await fsp.writeFile(
+      kaConfigPath,
+      JSON.stringify({
+        defaultModel: "ka-ok",
+        defaultMaxTokens: 128000,
+        models: {
+          "ka-ok": {
+            baseUrl,
+            apiKey: "ka-key-ok",
+            model: "ka-ok",
+            contextWindow: 128000,
+            pricing: { input: 2, cachedInput: 0.1, output: 10 },
+          },
+          "ka-bad": {
+            baseUrl,
+            apiKey: "ka-key-bad",
+            model: "keepalive-400-model",
+            contextWindow: 128000,
+          },
+        },
+      })
+    );
+
+    const kaClient = new McpClient({
+      EXTERNAL_MODELS_CONFIG_PATH: kaConfigPath,
+      EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+      EXTERNAL_MODELS_OUTPUTS_DIR: outputsDir,
+      EXTERNAL_MODELS_USAGE_FILE: kaUsageFile,
+      EXTERNAL_MODELS_SESSIONS_DIR: kaSessionsDir,
+      EXTERNAL_MODELS_KEEPALIVE_INTERVAL_MS: "120",
+      EXTERNAL_MODELS_KEEPALIVE_MAX_PINGS: "2",
+    });
+
+    const largePrompt = "Analyze this large technical context block carefully. ".repeat(80); // > 1024 est tokens
+    const waitFor = async (predicate, timeoutMs = 3000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return false;
+    };
+
+    try {
+      // 1. Schemas expose keep_warm on ask_external_model, start_external_task, and manage_external_session
+      const toolsRes = await kaClient.request("tools/list");
+      const toolsByName = Object.fromEntries(toolsRes.result.tools.map((t) => [t.name, t]));
+      assert.ok(toolsByName.ask_external_model.inputSchema.properties.keep_warm);
+      assert.ok(toolsByName.start_external_task.inputSchema.properties.keep_warm);
+      assert.ok(toolsByName.manage_external_session.inputSchema.properties.keep_warm);
+
+      // 2. keep_warm: true fires up to MAX_PINGS=2 lightweight non-streaming pings, logs source: "keepalive", never mutates session
+      const hitsBefore = mockHits.length;
+      const ask1 = await kaClient.callTool("ask_external_model", {
+        session_id: "ka-warm-1",
+        model: "ka-ok",
+        system: "Fixed system",
+        prompt: largePrompt,
+        keep_warm: true,
+      });
+      assert.ok(!ask1.result.isError, ask1.result.content[0].text);
+      const sessionBefore = JSON.parse(await fsp.readFile(path.join(kaSessionsDir, "ka-warm-1.json"), "utf8"));
+
+      const gotTwoPings = await waitFor(
+        () => mockHits.slice(hitsBefore).filter((h) => h.model === "ka-ok" && h.stream === false).length >= 2
+      );
+      assert.ok(gotTwoPings, "Expected 2 keepalive pings to fire");
+
+      // Wait another interval to confirm MAX_PINGS=2 cap is respected
+      await new Promise((r) => setTimeout(r, 200));
+      const kaHits = mockHits.slice(hitsBefore).filter((h) => h.model === "ka-ok" && h.stream === false);
+      assert.equal(kaHits.length, 2, "Must stop after KEEPALIVE_MAX_PINGS=2");
+      assert.equal(kaHits[0].max_tokens, 1);
+      assert.equal(kaHits[0].messages[kaHits[0].messages.length - 1].content, ".");
+
+      // Verify session messages and updatedAt were NOT mutated by keepalive pings
+      const sessionAfter = JSON.parse(await fsp.readFile(path.join(kaSessionsDir, "ka-warm-1.json"), "utf8"));
+      assert.equal(sessionAfter.messages.length, sessionBefore.messages.length);
+      assert.equal(sessionAfter.updatedAt, sessionBefore.updatedAt);
+
+      // Verify usage.jsonl recorded source: "keepalive"
+      const usageRes = await kaClient.callTool("app_get_usage", { limit: 20 });
+      const kaUsageRecs = usageRes.result.structuredContent.recent.filter((r) => r.source === "keepalive");
+      assert.equal(kaUsageRecs.length, 2);
+      assert.equal(kaUsageRecs[0].cachedTokens, 1400);
+
+      // 3. HTTP 400 on keepalive ping marks provider dead (keepaliveDead) and cancels remaining pings + future arms
+      const badHitsBefore = mockHits.length;
+      const bad1 = await kaClient.callTool("ask_external_model", {
+        session_id: "ka-bad-1",
+        model: "ka-bad",
+        prompt: largePrompt,
+        keep_warm: true,
+      });
+      assert.ok(!bad1.result.isError);
+      const gotBadPing = await waitFor(
+        () => mockHits.slice(badHitsBefore).filter((h) => h.model === "keepalive-400-model" && h.stream === false).length >= 1
+      );
+      assert.ok(gotBadPing, "Expected first keepalive ping to hit 400");
+      await new Promise((r) => setTimeout(r, 220));
+      const badPingsAfterFirst = mockHits
+        .slice(badHitsBefore)
+        .filter((h) => h.model === "keepalive-400-model" && h.stream === false);
+      assert.equal(badPingsAfterFirst.length, 1, "400 must cancel remaining keepalive pings");
+
+      // Second turn on same provider must not arm any more keepalive pings
+      const badHitsBefore2 = mockHits.length;
+      await kaClient.callTool("ask_external_model", {
+        session_id: "ka-bad-1",
+        model: "ka-bad",
+        prompt: "Second turn after keepaliveDead",
+        keep_warm: true,
+      });
+      await new Promise((r) => setTimeout(r, 220));
+      const badPingsAfterSecond = mockHits
+        .slice(badHitsBefore2)
+        .filter((h) => h.model === "keepalive-400-model" && h.stream === false);
+      assert.equal(badPingsAfterSecond.length, 0, "Provider in keepaliveDead must not re-arm keepalive");
+
+      // 4. Starting a new turn cancels pending keepalive timer (with keep_warm: false on turn 2, 0 pings fire)
+      const cancelHitsBefore = mockHits.length;
+      await kaClient.callTool("ask_external_model", {
+        session_id: "ka-cancel-1",
+        model: "ka-ok",
+        prompt: largePrompt,
+        keep_warm: true,
+      });
+      // Immediately send a second turn before the 120ms keepalive timer fires, with keep_warm: false
+      await kaClient.callTool("ask_external_model", {
+        session_id: "ka-cancel-1",
+        model: "ka-ok",
+        prompt: "Immediate follow-up cancels timer",
+        keep_warm: false,
+      });
+      await new Promise((r) => setTimeout(r, 260));
+      const cancelKaHits = mockHits
+        .slice(cancelHitsBefore)
+        .filter((h) => h.model === "ka-ok" && h.stream === false);
+      assert.equal(cancelKaHits.length, 0, "New turn must cancel pending keepalive timer");
+    } finally {
+      await kaClient.close();
+      await fsp.rm(kaTmp, { recursive: true, force: true });
+    }
   });
 });

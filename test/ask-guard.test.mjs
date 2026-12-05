@@ -10,9 +10,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const GUARD_PATH = path.join(ROOT, "hooks", "ask-guard.mjs");
 
-function runGuard(mode, args, env = {}) {
+function runGuard(mode, args, env = {}, extraPayload = {}) {
   const res = spawnSync(process.execPath, [GUARD_PATH, mode], {
-    input: JSON.stringify({ toolCall: { args } }),
+    input: JSON.stringify({ ...extraPayload, toolCall: { args } }),
     encoding: "utf8",
     env: { ...process.env, ...env },
   });
@@ -237,7 +237,7 @@ describe("hooks/ask-guard.mjs", () => {
     assert.deepEqual(explicitZero, { decision: "allow" });
 
     const explicitCustom = runGuard("poll", { job_ids: ["a", "b"], wait_seconds: 60 });
-    assert.deepEqual(explicitCustom, { decision: "allow" });
+    assert.deepEqual(explicitCustom, { decision: "allow", overwrite: { mode: "any" } });
 
     const stringWait = runGuard("poll", { job_id: "abc12345", wait_seconds: "120" });
     assert.deepEqual(stringWait, { decision: "allow", overwrite: { wait_seconds: 120 } });
@@ -470,5 +470,285 @@ describe("hooks/ask-guard.mjs", () => {
     );
     assert.equal(deletedModelOut.decision, "allow");
     assert.equal(deletedModelOut.overwrite?.max_tokens, 32768);
+  });
+
+  it("manage mode guards action:'send' without emitting max_tokens and fails open on other actions", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-models-guard-manage-"));
+    const cfgPath = path.join(tmpDir, "gateways.json");
+    await fsp.writeFile(
+      cfgPath,
+      JSON.stringify({
+        defaultModel: "gpt-6.2-sol",
+        defaultMaxTokens: 128000,
+        defaultReasoningEffort: "high",
+        models: {
+          "gpt-6.2-sol": { baseUrl: "https://gateway.hexide.fun/v1", apiKey: "k", model: "gpt-6.2-sol" },
+          "gpt-6.2-sol-free": {
+            baseUrl: "https://eide.pro/v1",
+            apiKey: "k",
+            model: "gpt-6.2-sol-free",
+            maxRequestBytes: 8000,
+          },
+        },
+      })
+    );
+    const env = { EXTERNAL_MODELS_CONFIG_PATH: cfgPath };
+
+    // Non-send actions fail open immediately
+    assert.deepEqual(runGuard("manage", { action: "list" }, env), { decision: "allow" });
+    assert.deepEqual(runGuard("manage", { action: "compact", session_id: "s1" }, env), { decision: "allow" });
+    assert.deepEqual(runGuard("unknown-mode", { prompt: "X".repeat(50_000) }, env), { decision: "allow" });
+
+    // action: "send" enforces 8KB *-free deny
+    const freeDeny = runGuard(
+      "manage",
+      { action: "send", session_id: "s1", model: "gpt-6.2-sol-free", prompt: "A".repeat(8500) },
+      env
+    );
+    assert.equal(freeDeny.decision, "deny");
+    assert.match(freeDeny.reason, /8000 B/);
+
+    // action: "send" enforces 40KB sync deny
+    const bigDeny = runGuard(
+      "manage",
+      { action: "send", session_id: "s1", model: "gpt-6.2-sol", prompt: "B".repeat(42_000) },
+      env
+    );
+    assert.equal(bigDeny.decision, "deny");
+
+    // action: "send" downgrades xhigh -> high on small prompt and never emits max_tokens
+    const effortDown = runGuard(
+      "manage",
+      { action: "send", session_id: "s1", model: "gpt-6.2-sol", reasoning_effort: "xhigh", prompt: "hi", max_tokens: 100 },
+      env
+    );
+    assert.equal(effortDown.decision, "allow");
+    assert.equal(effortDown.overwrite?.reasoning_effort, "high");
+    assert.equal(effortDown.overwrite?.max_tokens, undefined);
+  });
+
+  it("estimates exact line-range bytes instead of fixed 120B/line heuristic", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-models-guard-range-"));
+    const cfgPath = path.join(tmpDir, "gateways.json");
+    const longLinesFile = path.join(tmpDir, "minified-like.txt");
+    // 10 lines * 1200 chars = ~12KB (old heuristic: 10 * 120 * 1.1 = 1320B would miss 8KB limit!)
+    await fsp.writeFile(longLinesFile, Array.from({ length: 10 }, () => "x".repeat(1200)).join("\n"));
+    await fsp.writeFile(
+      cfgPath,
+      JSON.stringify({
+        defaultModel: "gpt-6.2-sol-free",
+        models: {
+          "gpt-6.2-sol-free": {
+            baseUrl: "https://eide.pro/v1",
+            apiKey: "k",
+            model: "gpt-6.2-sol-free",
+            maxRequestBytes: 8000,
+          },
+        },
+      })
+    );
+    const out = runGuard(
+      "sync",
+      { model: "gpt-6.2-sol-free", prompt: "inspect", file_paths: [`${longLinesFile}:1-10`] },
+      { EXTERNAL_MODELS_CONFIG_PATH: cfgPath }
+    );
+    assert.equal(out.decision, "deny");
+    assert.match(out.reason, /8000 B/);
+  });
+
+  it("poll mode auto-sets mode: 'any' for multi-job blocking waits and preserves explicit mode / non-blocking peeks", () => {
+    // Multi-job with omitted wait_seconds and omitted mode -> merges both into one overwrite
+    const multiOmitted = runGuard("poll", { job_ids: ["j1", "j2"] });
+    assert.deepEqual(multiOmitted, { decision: "allow", overwrite: { wait_seconds: 120, mode: "any" } });
+
+    // Combined job_id + job_ids counted as unique IDs
+    const combined = runGuard("poll", { job_id: "j1", job_ids: ["j2"], wait_seconds: "30" });
+    assert.deepEqual(combined, { decision: "allow", overwrite: { wait_seconds: 30, mode: "any" } });
+
+    // Duplicate IDs collapse to 1 unique ID -> no mode: "any"
+    const dupes = runGuard("poll", { job_id: "j1", job_ids: ["j1"], wait_seconds: 60 });
+    assert.deepEqual(dupes, { decision: "allow" });
+
+    // Explicit mode: "all" is preserved
+    const explicitAll = runGuard("poll", { job_ids: ["j1", "j2"], wait_seconds: 60, mode: "all" });
+    assert.deepEqual(explicitAll, { decision: "allow" });
+
+    // wait_seconds: 0 (non-blocking peek) does not inject mode: "any"
+    const peekMulti = runGuard("poll", { job_ids: ["j1", "j2"], wait_seconds: 0 });
+    assert.deepEqual(peekMulti, { decision: "allow" });
+  });
+
+  it("EXTERNAL_MODELS_AUTO_SESSION=1 injects auto-<repo>-<modelSlug>, respects exclusions, conflicts, size/age resets, and folds history bytes", async () => {
+    const autoTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-auto-"));
+    const autoSessionsDir = path.join(autoTmp, "sessions");
+    const repoDir = path.join(autoTmp, "My Cool_Repo");
+    const nestedDir = path.join(repoDir, "src", "nested");
+    await fsp.mkdir(autoSessionsDir, { recursive: true });
+    await fsp.mkdir(path.join(repoDir, ".git"), { recursive: true });
+    await fsp.mkdir(nestedDir, { recursive: true });
+    const srcFile = path.join(nestedDir, "index.ts");
+    await fsp.writeFile(srcFile, "export const v = 1;\n");
+
+    const baseEnv = {
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_SESSIONS_DIR: autoSessionsDir,
+    };
+    const autoEnv = { ...baseEnv, EXTERNAL_MODELS_AUTO_SESSION: "1" };
+
+    try {
+      // 1. Disabled by default when EXTERNAL_MODELS_AUTO_SESSION is not set
+      const disabledOut = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2500) },
+        baseEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(disabledOut.decision, "allow");
+      assert.equal(disabledOut.overwrite?.session_id, undefined);
+
+      // 2. Derives auto-<repo>-<modelSlug> from file_paths[0] git root
+      const fromFile = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "Review this", file_paths: [srcFile] },
+        autoEnv
+      );
+      assert.equal(fromFile.decision, "allow");
+      assert.equal(fromFile.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+
+      // 3. Falls back to payload.cwd when no file_paths, and to "default" when neither present
+      const fromCwd = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
+        autoEnv,
+        { cwd: nestedDir }
+      );
+      assert.equal(fromCwd.decision, "allow");
+      assert.equal(fromCwd.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+
+      const fromDefault = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2200) },
+        autoEnv
+      );
+      assert.equal(fromDefault.decision, "allow");
+      assert.equal(fromDefault.overwrite?.session_id, "auto-default-gpt-6.2-sol");
+
+      // 4. Exclusions: small prompt (<2048 B) with 0 files, *-free, dry_run, reset_session, async wait_seconds: 0
+      assert.equal(
+        runGuard("sync", { model: "gpt-6.2-sol", prompt: "short" }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        undefined
+      );
+      assert.equal(
+        runGuard("sync", { model: "gpt-6.2-sol-free", prompt: "A".repeat(2200) }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        undefined
+      );
+      assert.deepEqual(
+        runGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), dry_run: true }, autoEnv, { cwd: repoDir }),
+        { decision: "allow" }
+      );
+      assert.equal(
+        runGuard("sync", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), reset_session: true }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        undefined
+      );
+      assert.equal(
+        runGuard("async", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 0 }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        undefined
+      );
+      // Async with default/positive wait_seconds IS eligible
+      const asyncEligible = runGuard(
+        "async",
+        { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 120 },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(asyncEligible.overwrite?.session_id, "auto-my-cool_repo-gpt-6.2-sol");
+
+      // 5. Existing auto-session: system conflict skips injection; matching/omitted system folds history bytes into totalBytes
+      const autoId = "auto-my-cool_repo-gpt-6.2-sol";
+      await fsp.writeFile(
+        path.join(autoSessionsDir, `${autoId}.json`),
+        JSON.stringify({
+          session_id: autoId,
+          model: "gpt-6.2-sol",
+          system: "Fixed auditor system",
+          messages: [
+            { role: "user", content: "U".repeat(5000) },
+            { role: "assistant", content: "A".repeat(5000) },
+          ],
+          updatedAt: new Date().toISOString(),
+        })
+      );
+
+      const sysConflict = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", system: "Different system", prompt: "P".repeat(2500) },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(sysConflict.decision, "allow");
+      assert.equal(sysConflict.overwrite?.session_id, undefined);
+
+      // ~10KB history + 2.5KB prompt >= 12KB -> downgrades high -> medium AND injects session_id
+      const folded = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", reasoning_effort: "high", prompt: "P".repeat(2500) },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(folded.decision, "allow");
+      assert.equal(folded.overwrite?.session_id, autoId);
+      assert.equal(folded.overwrite?.reasoning_effort, "medium");
+      assert.equal(folded.overwrite?.reset_session, undefined);
+
+      // 6. Existing auto-session >= 24 KB sets overwrite.reset_session = true
+      await fsp.writeFile(
+        path.join(autoSessionsDir, `${autoId}.json`),
+        JSON.stringify({
+          session_id: autoId,
+          model: "gpt-6.2-sol",
+          system: null,
+          messages: [
+            { role: "user", content: "U".repeat(13_000) },
+            { role: "assistant", content: "A".repeat(13_000) },
+          ],
+          updatedAt: new Date().toISOString(),
+        })
+      );
+      const largeReset = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(largeReset.decision, "allow");
+      assert.equal(largeReset.overwrite?.session_id, autoId);
+      assert.equal(largeReset.overwrite?.reset_session, true);
+
+      // 7. Existing auto-session > 45 min old sets overwrite.reset_session = true
+      await fsp.writeFile(
+        path.join(autoSessionsDir, `${autoId}.json`),
+        JSON.stringify({
+          session_id: autoId,
+          model: "gpt-6.2-sol",
+          system: null,
+          messages: [
+            { role: "user", content: "Old msg" },
+            { role: "assistant", content: "Old reply" },
+          ],
+          updatedAt: new Date(Date.now() - 50 * 60 * 1000).toISOString(),
+        })
+      );
+      const staleReset = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "P".repeat(2500) },
+        autoEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(staleReset.decision, "allow");
+      assert.equal(staleReset.overwrite?.session_id, autoId);
+      assert.equal(staleReset.overwrite?.reset_session, true);
+    } finally {
+      await fsp.rm(autoTmp, { recursive: true, force: true });
+    }
   });
 });

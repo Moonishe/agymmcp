@@ -167,7 +167,13 @@ let sessionsError: string | null = null;
 let selectedSessionId: string | null = null;
 let selectedSessionDetail: SessionDetail | null = null;
 let chatConfirmDeleteId: string | null = null;
+let chatConfirmPrune = false;
 let chatSending = false;
+let chatPruning = false;
+let chatCompacting = false;
+let sessionsReqSeq = 0;
+let historyReqSeq = 0;
+let apiKeyDirty = false;
 let chatFeedback: { type: "ok" | "err"; text: string } | null = null;
 let chatDraftEffort: Effort | "" = "";
 let chatReplyDrafts: Record<string, string> = {};
@@ -570,6 +576,7 @@ function renderEditorHeaderActions() {
 function renderModelForm() {
   const el = document.getElementById("model-editor");
   if (!el) return;
+  apiKeyDirty = false;
 
   const existingLimits = document.getElementById("sec-limits") as HTMLDetailsElement | null;
   if (existingLimits) limitsOpen = existingLimits.open;
@@ -728,6 +735,10 @@ function renderModelForm() {
     void saveModelForm(e);
   });
 
+  document.getElementById("f-apikey")?.addEventListener("input", () => {
+    apiKeyDirty = true;
+  });
+
   document.getElementById("btn-toggle-key")?.addEventListener("click", () => {
     const inp = document.getElementById("f-apikey") as HTMLInputElement;
     const btn = document.getElementById("btn-toggle-key") as HTMLButtonElement;
@@ -813,7 +824,7 @@ function renderJobs() {
           <td>${esc(j.model)}</td>
           <td><span class="tag ${cls}">${esc(j.status)}</span></td>
           <td class="num">${esc(fmtTime(j.startedAt))}</td>
-          <td class="num">${j.elapsedSec.toFixed(1)}s</td>
+          <td class="num">${(j.elapsedSec ?? 0).toFixed(1)}s</td>
           <td class="num">${j.costUsd !== null ? esc(fmtUsd(j.costUsd)) : "—"}</td>
           <td class="wrap-cell muted">${esc(outInfo)}</td>
         </tr>`;
@@ -877,7 +888,7 @@ function renderUsage() {
           <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.promptTokens)) + cached}</td>
           <td class="num">${r.hasUsage === false ? "—" : esc(fmtTok(r.completionTokens)) + reasoning}</td>
           <td class="num">${esc(fmtUsd(r.costUsd ?? null))}${tier}</td>
-          <td class="num">${r.elapsedSec !== undefined ? esc(r.elapsedSec.toFixed(1)) + "s" : ""}</td>
+          <td class="num">${typeof r.elapsedSec === "number" ? esc(r.elapsedSec.toFixed(1)) + "s" : ""}</td>
         </tr>`;
     })
     .join("");
@@ -939,6 +950,7 @@ function renderChatsRail() {
       <h2 class="sec-title">Chats <span class="count-num">(${sessionsList.length})</span></h2>
       <div class="rail-actions">
         <button id="btn-chat-new" type="button" class="btn sm">+ New</button>
+        <button id="btn-chat-prune" type="button" class="btn sm${chatConfirmPrune ? " danger" : ""}" title="Remove inactive sessions older than 24h" ${chatPruning ? "disabled" : ""}>${chatPruning ? "Pruning..." : chatConfirmPrune ? "Confirm prune?" : "Prune >24h"}</button>
         <button id="btn-chat-refresh" type="button" class="btn sm">Refresh</button>
       </div>
     </div>
@@ -972,13 +984,25 @@ function renderChatsRail() {
     selectedSessionId = null;
     selectedSessionDetail = null;
     chatConfirmDeleteId = null;
+    chatConfirmPrune = false;
     chatFeedback = null;
     chatNewDraft = null;
     renderChatsRail();
     renderChatViewer();
   });
 
+  document.getElementById("btn-chat-prune")?.addEventListener("click", () => {
+    if (!chatConfirmPrune) {
+      chatConfirmPrune = true;
+      renderChatsRail();
+      return;
+    }
+    chatConfirmPrune = false;
+    void pruneOldSessions();
+  });
+
   document.getElementById("btn-chat-refresh")?.addEventListener("click", () => {
+    chatConfirmPrune = false;
     void refreshSessions(true);
   });
 
@@ -988,6 +1012,7 @@ function renderChatsRail() {
       if (!sid) return;
       selectedSessionId = sid;
       chatConfirmDeleteId = null;
+      chatConfirmPrune = false;
       chatFeedback = null;
       renderChatsRail();
       void loadSessionHistory(sid);
@@ -1111,13 +1136,14 @@ function renderChatViewer() {
         </div>
       </div>
       <div class="editor-actions">
-        <button id="btn-chat-reload" type="button" class="btn sm" ${chatSending ? "disabled" : ""}>Refresh</button>
-        <button id="btn-chat-clear" type="button" class="btn sm" ${chatSending ? "disabled" : ""}>Clear</button>
+        <button id="btn-chat-reload" type="button" class="btn sm" ${chatSending || chatCompacting ? "disabled" : ""}>Refresh</button>
+        ${msgCount > 4 ? `<button id="btn-chat-compact" type="button" class="btn sm" title="Compact older turns into a summary (keeps last 2 turns)" ${chatSending || chatCompacting ? "disabled" : ""}>${chatCompacting ? "Compacting..." : "Compact"}</button>` : ""}
+        <button id="btn-chat-clear" type="button" class="btn sm" ${chatSending || chatCompacting ? "disabled" : ""}>Clear</button>
         ${
           confirmingDelete
-            ? `<button id="btn-chat-del-confirm" type="button" class="btn sm danger-confirm" ${chatSending ? "disabled" : ""}>Confirm delete?</button>
+            ? `<button id="btn-chat-del-confirm" type="button" class="btn sm danger-confirm" ${chatSending || chatCompacting ? "disabled" : ""}>Confirm delete?</button>
                <button id="btn-chat-del-cancel" type="button" class="btn sm ghost">Cancel</button>`
-            : `<button id="btn-chat-del" type="button" class="btn sm danger" ${chatSending ? "disabled" : ""}>Delete</button>`
+            : `<button id="btn-chat-del" type="button" class="btn sm danger" ${chatSending || chatCompacting ? "disabled" : ""}>Delete</button>`
         }
       </div>
     </div>
@@ -1181,6 +1207,9 @@ function renderChatViewer() {
   document.getElementById("btn-chat-reload")?.addEventListener("click", () => {
     void loadSessionHistory(sid);
   });
+  document.getElementById("btn-chat-compact")?.addEventListener("click", () => {
+    void compactSelectedSession(sid);
+  });
   document.getElementById("btn-chat-clear")?.addEventListener("click", () => {
     void clearSelectedSession(sid);
   });
@@ -1231,8 +1260,10 @@ function isChatComposerDirty(): boolean {
 }
 
 async function refreshSessions(loadDetail = false, fromPoll = false) {
+  const seq = ++sessionsReqSeq;
   try {
     const res = await app.callServerTool({ name: "app_get_sessions", arguments: {} });
+    if (seq !== sessionsReqSeq) return;
     const sc = res.structuredContent as { sessions?: SessionSummary[] } | undefined;
     if (res.isError || !Array.isArray(sc?.sessions)) {
       sessionsError = res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to load sessions";
@@ -1248,6 +1279,7 @@ async function refreshSessions(loadDetail = false, fromPoll = false) {
       }
     }
   } catch (err) {
+    if (seq !== sessionsReqSeq) return;
     sessionsError = String(err);
   }
   renderChatsRail();
@@ -1273,11 +1305,13 @@ async function refreshSessions(loadDetail = false, fromPoll = false) {
 }
 
 async function loadSessionHistory(sessionId: string) {
+  const seq = ++historyReqSeq;
   try {
     const res = await app.callServerTool({
       name: "app_get_session_history",
       arguments: { session_id: sessionId },
     });
+    if (seq !== historyReqSeq) return;
     const sc = res.structuredContent as { session?: SessionDetail } | undefined;
     if (res.isError || !sc?.session) {
       chatFeedback = {
@@ -1288,9 +1322,101 @@ async function loadSessionHistory(sessionId: string) {
       selectedSessionDetail = sc.session;
     }
   } catch (err) {
+    if (seq !== historyReqSeq) return;
     chatFeedback = { type: "err", text: String(err) };
   }
   renderChatViewer();
+}
+
+async function pruneOldSessions() {
+  if (chatPruning) return;
+  chatPruning = true;
+  renderChatsRail();
+  try {
+    const res = await app.callServerTool({
+      name: "app_prune_sessions",
+      arguments: {},
+    });
+    const sc = res.structuredContent as
+      | { prunedCount?: number; skippedActive?: number; ttlHours?: number; sessions?: SessionSummary[] }
+      | undefined;
+    if (res.isError) {
+      showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to prune old sessions");
+    } else {
+      if (Array.isArray(sc?.sessions)) sessionsList = sc.sessions;
+      if (selectedSessionId && !sessionsList.some((s) => s.session_id === selectedSessionId)) {
+        selectedSessionId = sessionsList[0]?.session_id || null;
+        selectedSessionDetail = null;
+      }
+      const n = Number(sc?.prunedCount) || 0;
+      const ttl = sc?.ttlHours ?? 24;
+      const skipped = Number(sc?.skippedActive) || 0;
+      const skipNote = skipped > 0 ? ` (${skipped} active skipped)` : "";
+      showBanner(
+        "ok",
+        n > 0
+          ? `Pruned ${n} inactive session${n === 1 ? "" : "s"} older than ${ttl}h${skipNote}`
+          : `No inactive sessions older than ${ttl}h${skipNote}`
+      );
+    }
+  } catch (err) {
+    showBanner("err", `Failed to prune sessions: ${String(err)}`);
+  }
+  chatPruning = false;
+  renderChatsRail();
+  if (selectedSessionId && !selectedSessionDetail) {
+    await loadSessionHistory(selectedSessionId);
+  } else {
+    renderChatViewer();
+  }
+}
+
+async function compactSelectedSession(sessionId: string) {
+  if (chatCompacting || chatSending) return;
+  chatCompacting = true;
+  chatFeedback = null;
+  renderChatViewer();
+  try {
+    const res = await app.callServerTool({
+      name: "app_compact_session",
+      arguments: { session_id: sessionId },
+    });
+    const sc = res.structuredContent as
+      | {
+          compacted?: boolean;
+          reason?: string;
+          beforeMessages?: number;
+          afterMessages?: number;
+          savedChars?: number;
+          mode?: string;
+          session?: SessionDetail;
+          sessions?: SessionSummary[];
+        }
+      | undefined;
+    if (res.isError) {
+      chatFeedback = {
+        type: "err",
+        text: res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to compact session",
+      };
+    } else {
+      if (Array.isArray(sc?.sessions)) sessionsList = sc.sessions;
+      if (sc?.session && selectedSessionId === sessionId) selectedSessionDetail = sc.session;
+      if (sc?.compacted) {
+        const saved = sc.savedChars ? `, saved ${fmtBytes(sc.savedChars)}` : "";
+        const msg = `Compacted ${sc.beforeMessages} -> ${sc.afterMessages} msgs${saved}`;
+        chatFeedback = { type: "ok", text: msg };
+        showBanner("ok", `${msg} in "${sessionId}"`);
+      } else {
+        chatFeedback = { type: "ok", text: sc?.reason || "Session is already compact" };
+      }
+    }
+  } catch (err) {
+    chatFeedback = { type: "err", text: String(err) };
+  }
+  chatCompacting = false;
+  renderChatsRail();
+  renderChatViewer();
+  void refreshUsage();
 }
 
 async function clearSelectedSession(sessionId: string) {
@@ -1436,29 +1562,37 @@ async function refreshJobs() {
 }
 
 async function refreshConfig(resetForm = false) {
-  const res = await app.callServerTool({
-    name: "app_get_config",
-    arguments: {},
-  });
-  const sc = res.structuredContent as GatewaysConfig | undefined;
-  if (sc && sc.models) {
-    state = sc;
-    if (selectedAlias && !state.models[selectedAlias]) {
-      selectedAlias = null;
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_config",
+      arguments: {},
+    });
+    if (res.isError) {
+      showBanner("err", res.content?.[0]?.type === "text" ? res.content[0].text : "Failed to load config");
+      return;
     }
-    if (!selectedAlias && !formInitialized) {
-      selectedAlias = state.defaultModel || Object.keys(state.models)[0] || null;
-    }
-    renderDefaults();
-    renderModelsList();
-    if (!formInitialized || resetForm) {
-      if (!selectedAlias && Object.keys(state.models).length > 0 && resetForm) {
+    const sc = res.structuredContent as GatewaysConfig | undefined;
+    if (sc && sc.models) {
+      state = sc;
+      if (selectedAlias && !state.models[selectedAlias]) {
+        selectedAlias = null;
+      }
+      if (!selectedAlias && !formInitialized) {
         selectedAlias = state.defaultModel || Object.keys(state.models)[0] || null;
       }
-      renderModelForm();
-      formInitialized = true;
+      renderDefaults();
+      renderModelsList();
+      if (!formInitialized || resetForm) {
+        if (!selectedAlias && Object.keys(state.models).length > 0 && resetForm) {
+          selectedAlias = state.defaultModel || Object.keys(state.models)[0] || null;
+        }
+        renderModelForm();
+        formInitialized = true;
+      }
+      renderHeaderPill();
     }
-    renderHeaderPill();
+  } catch (err) {
+    showBanner("err", `Failed to load config: ${String(err)}`);
   }
 }
 
@@ -1525,8 +1659,11 @@ async function saveModelForm(e: Event) {
         previousAlias: selectedAlias,
         model,
         baseUrl,
-        apiKey,
-        clearApiKey: apiKey === "",
+        ...(apiKeyDirty
+          ? { apiKey, clearApiKey: apiKey === "" }
+          : !selectedAlias && apiKey
+            ? { apiKey }
+            : {}),
         contextWindow: ctxRaw ? Number(ctxRaw) : null,
         defaultMaxTokens: maxRaw ? Number(maxRaw) : null,
         maxRequestBytes: maxBytesRaw ? Number(maxBytesRaw) : null,
@@ -1675,7 +1812,7 @@ async function boot() {
     if (document.visibilityState !== "hidden") {
       void refreshJobs();
       void refreshUsage();
-      if (activeTab === "chats" && !chatSending) {
+      if (activeTab === "chats" && !chatSending && !chatCompacting && !chatPruning) {
         void refreshSessions(Boolean(selectedSessionId), true);
       }
     }
