@@ -23,6 +23,7 @@ interface ModelConfig {
   promptCacheKey?: boolean;
   keepWarm?: boolean;
   streamUsage?: boolean;
+  noCache?: boolean;
   pricing?: unknown;
 }
 
@@ -863,6 +864,10 @@ function renderModelForm() {
           <label>
             <span>Usage in streaming responses</span>
             <select id="f-stream-usage">${booleanOptions(current.streamUsage)}</select>
+          </label>
+          <label>
+            <span>No server cache (one-shot)</span>
+            <select id="f-no-cache">${booleanOptions(current.noCache)}</select>
           </label>
         </div>
       </details>
@@ -1959,6 +1964,7 @@ async function saveModelForm(e: Event) {
         promptCacheKey: readBooleanOption("f-prompt-cache-key"),
         keepWarm: readBooleanOption("f-keep-warm"),
         streamUsage: readBooleanOption("f-stream-usage"),
+        noCache: readBooleanOption("f-no-cache"),
         setAsDefault: isDefault,
       },
     });

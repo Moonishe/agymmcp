@@ -210,3 +210,239 @@ test("cache fidelity, credential routing, session integrity and attachment prefl
     assert.ok(report.attached_files.some(f=>f.path.endsWith("app.js")));
   });
 });
+
+test("keepalive preserves reasoning effort & responses apiType, skips expired slow turns, stops on quota 429, and noCache fallback does not re-pin session", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "mmcp-keepalive-fix-"));
+  const hits = [];
+  const mock = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    hits.push({ url: req.url, body });
+
+    if (body.model === "resp-warm") {
+      if (body.stream === false) {
+        // Test SSE keepalive response parsing on Responses relays that always stream
+        res.setHeader("Content-Type", "text/event-stream");
+        const completed = {
+          type: "response.completed",
+          response: {
+            model: "resp-warm",
+            status: "completed",
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+            usage: { input_tokens: 1500, output_tokens: 4, input_tokens_details: { cached_tokens: 1400 } },
+          },
+        };
+        res.end(`data: ${JSON.stringify(completed)}\n\n`);
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        model: "resp-warm",
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 1500, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+      }));
+      return;
+    }
+    if (body.model === "slow-turn") {
+      await new Promise((r) => setTimeout(r, 290));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        model: "slow-turn",
+        choices: [{ message: { content: "slow ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1500, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 0 } },
+      }));
+      return;
+    }
+    if (body.model === "quota-ka") {
+      const last = body.messages.at(-1)?.content || "";
+      if (last === ".") {
+        res.statusCode = 429;
+        res.end(JSON.stringify({ error: { message: "Your token-plan 1-month quota has been exhausted." } }));
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        model: "quota-ka",
+        choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1500, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 0 } },
+      }));
+      return;
+    }
+    if (body.model === "cacheable-primary") {
+      const last = body.messages.at(-1)?.content || "";
+      if (last !== "turn1") {
+        res.statusCode = 429;
+        res.end(JSON.stringify({ error: { message: "Your token-plan 1-month quota has been exhausted." } }));
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        model: "cacheable-primary",
+        choices: [{ message: { content: "p1" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1500, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 0 } },
+      }));
+      return;
+    }
+    if (body.model === "nocache-fb") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        model: "nocache-fb",
+        choices: [{ message: { content: "fb ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1500, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 0 } },
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("not found");
+  });
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${mock.address().port}/v1`;
+  const cfgPath = path.join(root, "gateways.json");
+  const sessionsDir = path.join(root, "sessions");
+  await writeFile(cfgPath, JSON.stringify({
+    defaultModel: "resp-warm",
+    defaultMaxTokens: 4000,
+    models: {
+      "resp-warm": { baseUrl, apiKey: "k-resp", model: "resp-warm", apiType: "responses", contextWindow: 64000 },
+      "resp-nokey": { baseUrl, apiKey: "k-resp2", model: "resp-warm", apiType: "responses", promptCacheKey: false, contextWindow: 64000 },
+      "slow-turn": { baseUrl, apiKey: "k-slow", model: "slow-turn", contextWindow: 64000 },
+      "quota-ka": { baseUrl, apiKey: "k-quota", model: "quota-ka", contextWindow: 64000 },
+      "cacheable-primary": { baseUrl, apiKey: "k-prim", model: "cacheable-primary", fallbackModel: ["nocache-fb"], contextWindow: 64000 },
+      "nocache-fb": { baseUrl, apiKey: "k-fb", model: "nocache-fb", noCache: true, contextWindow: 64000 },
+    },
+  }));
+  const child = spawn(process.execPath, [path.join(rootPath, "dist/server.mjs")], {
+    env: {
+      ...process.env,
+      EXTERNAL_MODELS_CONFIG_PATH: cfgPath,
+      EXTERNAL_MODELS_USAGE_FILE: path.join(root, "usage.jsonl"),
+      EXTERNAL_MODELS_JOBS_DIR: path.join(root, "jobs"),
+      EXTERNAL_MODELS_OUTPUTS_DIR: path.join(root, "outputs"),
+      EXTERNAL_MODELS_SESSIONS_DIR: sessionsDir,
+      EXTERNAL_MODELS_KEEPALIVE_INTERVAL_MS: "160",
+      EXTERNAL_MODELS_KEEPALIVE_MAX_PINGS: "2",
+    },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  let id = 0;
+  const pending = new Map();
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    const msg = JSON.parse(line);
+    const resolve = pending.get(msg.id);
+    if (resolve) { pending.delete(msg.id); resolve(msg.result); }
+  });
+  const call = (name, args) => new Promise((resolve, reject) => {
+    const n = ++id;
+    pending.set(n, resolve);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name, arguments: args } }) + "\n");
+    setTimeout(() => reject(new Error("timeout")), 8000).unref();
+  });
+  t.after(async () => {
+    child.kill();
+    mock.closeAllConnections();
+    await new Promise((r) => mock.close(r));
+    await rm(root, { recursive: true, force: true, maxRetries: 4 });
+  });
+
+  const bigPrompt = "Cache test context block with repeated structured tokens. ".repeat(85);
+  const waitFor = async (fn, ms = 2500) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return false;
+  };
+
+  // 1. Responses apiType sends prompt_cache_key by default (unless promptCacheKey: false) AND keep_warm uses /v1/responses + last reasoning_effort
+  const r1 = await call("ask_external_model", {
+    model: "resp-warm", session_id: "resp-ka-1", prompt: bigPrompt, reasoning_effort: "high", keep_warm: true,
+  });
+  assert.ok(!r1.isError, r1.content[0].text);
+  const gotRespPing = await waitFor(() => hits.some((h) => h.url === "/v1/responses" && h.body.stream === false));
+  assert.ok(gotRespPing, "Responses model must receive keepalive ping on /v1/responses");
+  const respTurn = hits.find((h) => h.url === "/v1/responses" && h.body.stream === true);
+  const respPing = hits.find((h) => h.url === "/v1/responses" && h.body.stream === false);
+  assert.equal(respTurn.body.prompt_cache_key, "resp-ka-1", "Responses must default prompt_cache_key on");
+  assert.equal(respPing.body.prompt_cache_key, "resp-ka-1", "Responses keepalive must reuse prompt_cache_key");
+  assert.equal(respPing.body.reasoning?.effort, "high", "Keepalive must preserve session reasoning_effort");
+
+  // Explicit promptCacheKey: false still suppresses prompt_cache_key on responses
+  const beforeNoKey = hits.length;
+  await call("ask_external_model", { model: "resp-nokey", session_id: "resp-nokey-1", prompt: "short" });
+  assert.equal(hits[beforeNoKey].body.prompt_cache_key, undefined);
+
+  // 2. Slow turn exceeding 1.5 * KEEPALIVE_INTERVAL_MS (290ms >= 240ms) skips arming keepalive
+  const beforeSlow = hits.length;
+  await call("ask_external_model", { model: "slow-turn", session_id: "slow-1", prompt: bigPrompt, keep_warm: true });
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(
+    hits.slice(beforeSlow).filter((h) => h.body.model === "slow-turn" && h.body.stream === false).length,
+    0,
+    "Slow turn exceeding TTL window must not arm keepalive"
+  );
+
+  // 3. Quota-exhausted 429 marks keepaliveDead immediately (exactly 1 ping, no retry)
+  const beforeQuota = hits.length;
+  await call("ask_external_model", { model: "quota-ka", session_id: "quota-1", prompt: bigPrompt, keep_warm: true });
+  const gotQuotaPing = await waitFor(() => hits.slice(beforeQuota).some((h) => h.body.model === "quota-ka" && h.body.stream === false));
+  assert.ok(gotQuotaPing);
+  await new Promise((r) => setTimeout(r, 350));
+  assert.equal(
+    hits.slice(beforeQuota).filter((h) => h.body.model === "quota-ka" && h.body.stream === false).length,
+    1,
+    "Quota-exhausted 429 must disable keepalive immediately without retrying"
+  );
+
+  // 4. Fallback to noCache: true model does not re-pin session.model or arm keepalive on it
+  const beforeFb = hits.length;
+  await call("ask_external_model", { model: "cacheable-primary", session_id: "fb-pin-1", prompt: "turn1" });
+  const r2 = await call("ask_external_model", { session_id: "fb-pin-1", prompt: bigPrompt, keep_warm: true });
+  assert.ok(!r2.isError, r2.content[0].text);
+  assert.ok(r2.content[0].text.includes("fb ok"));
+  const saved = JSON.parse(await readFile(path.join(sessionsDir, "fb-pin-1.json"), "utf8"));
+  assert.equal(saved.model, "cacheable-primary", "noCache fallback must not permanently overwrite session.model");
+  await new Promise((r) => setTimeout(r, 260));
+  assert.equal(
+    hits.slice(beforeFb).filter((h) => h.body.model === "nocache-fb" && h.body.stream === false).length,
+    0,
+    "noCache model must never arm keepalive"
+  );
+
+  // 5. Turn-1 fallback to noCache: true model ALSO keeps requested primary model
+  const rT1Fb = await call("ask_external_model", { model: "cacheable-primary", session_id: "fb-pin-t1", prompt: "turn1-fail" });
+  assert.ok(!rT1Fb.isError, rT1Fb.content[0].text);
+  const savedT1 = JSON.parse(await readFile(path.join(sessionsDir, "fb-pin-t1.json"), "utf8"));
+  assert.equal(savedT1.model, "cacheable-primary", "Turn-1 noCache fallback must preserve requestedModel");
+
+  // 6. SSE keepalive logged cachedTokens=1400 and cacheKeyStatus='sent'
+  const usageRecent = (await call("app_get_usage", { limit: 20 })).structuredContent.recent;
+  const respKaRec = usageRecent.find((r) => r.source === "keepalive" && r.model === "resp-warm");
+  assert.ok(respKaRec, "SSE keepalive must record usage");
+  assert.equal(respKaRec.cachedTokens, 1400);
+  assert.equal(respKaRec.cacheKeyStatus, "sent");
+
+  // 7. app_save_model preserves prev.headers, prev.disabled, and noCache
+  const rawCfg = JSON.parse(await readFile(cfgPath, "utf8"));
+  rawCfg.models["header-model"] = {
+    baseUrl, apiKey: "k-hdr", model: "resp-warm", apiType: "responses",
+    disabled: true, headers: { "User-Agent": "codex_cli_rs/0.1.0" }, noCache: true,
+  };
+  await writeFile(cfgPath, JSON.stringify(rawCfg));
+  const savedModelRes = await call("app_save_model", { alias: "header-model", baseUrl, description: "updated" });
+  assert.ok(!savedModelRes.isError, savedModelRes.content[0].text);
+  const savedCfg = JSON.parse(await readFile(cfgPath, "utf8"));
+  assert.deepEqual(savedCfg.models["header-model"].headers, { "User-Agent": "codex_cli_rs/0.1.0" });
+  assert.equal(savedCfg.models["header-model"].disabled, true);
+  assert.equal(savedCfg.models["header-model"].noCache, true);
+
+  // 8. ask-guard skips auto-session_id injection on noCache: true models
+  const guardOut = JSON.parse(spawnSync(process.execPath, [path.join(rootPath, "hooks/ask-guard.mjs"), "async"], {
+    env: { ...process.env, EXTERNAL_MODELS_CONFIG_PATH: cfgPath, EXTERNAL_MODELS_SESSIONS_DIR: sessionsDir, EXTERNAL_MODELS_AUTO_SESSION: "1" },
+    encoding: "utf8",
+    input: JSON.stringify({ cwd: root, conversationId: "conv-nocache", tool_input: { model: "nocache-fb", prompt: "x".repeat(3000) } }),
+  }).stdout);
+  assert.equal(guardOut.overwrite?.session_id, undefined, "noCache model must not get auto session_id");
+});

@@ -42,6 +42,7 @@ const APP_URI = "ui://external-models/panel.html";
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 523, 524]);
 const PROVIDER_DEAD_STATUSES = new Set([401, 402, 403]);
 const KEEPALIVE_DEAD_STATUSES = new Set([400, 401, 402, 403, 422]);
+const QUOTA_EXHAUSTED_RX = /quota.*exhausted|exhausted.*quota|insufficient_quota|out of quota|credit.*exhausted|billing.*limit|exceeded your current quota/i;
 const KEEPALIVE_ENABLED = ["1", "true"].includes(
   (process.env.EXTERNAL_MODELS_KEEPALIVE || "").trim().toLowerCase()
 );
@@ -87,6 +88,7 @@ const diskJobCache = new Map();
 const sessions = new Map();
 // session_id -> mtimeMs of the on-disk JSON backing the cached in-memory copy (detects writes by other server processes)
 const sessionDiskMtimes = new Map();
+const sessionDiskSizes = new Map();
 const sessionLocks = new Map();
 const keepaliveTimers = new Map();
 const keepaliveDead = new Set();
@@ -407,6 +409,10 @@ function normalizeSessionRecord(raw, fallbackId) {
     credentialId: typeof raw.credentialId === "string" ? raw.credentialId : null,
     revision: typeof raw.revision === "string" ? raw.revision : null,
     cacheAnchor: Object.hasOwn(raw, "cacheAnchor") ? raw.cacheAnchor : undefined,
+    lastReasoningEffort:
+      typeof raw.lastReasoningEffort === "string" && raw.lastReasoningEffort.trim()
+        ? raw.lastReasoningEffort.trim().toLowerCase()
+        : null,
     upstreamModel: typeof raw.upstreamModel === "string" && raw.upstreamModel ? raw.upstreamModel : null,
     system: typeof raw.system === "string" && raw.system.length > 0 ? raw.system : null,
     messages,
@@ -447,6 +453,7 @@ async function persistSession(session) {
     requestedModel: session.requestedModel,
     credentialId: session.credentialId,
     cacheAnchor: session.cacheAnchor,
+    ...(session.lastReasoningEffort ? { lastReasoningEffort: session.lastReasoningEffort } : {}),
     revision,
     ...(session.upstreamModel ? { upstreamModel: session.upstreamModel } : {}),
     system: session.system ?? null,
@@ -481,9 +488,12 @@ async function persistSession(session) {
   }
   session.revision = revision;
   try {
-    sessionDiskMtimes.set(session.session_id, (await fsp.stat(fp)).mtimeMs);
+    const stAfter = await fsp.stat(fp);
+    sessionDiskMtimes.set(session.session_id, stAfter.mtimeMs);
+    sessionDiskSizes.set(session.session_id, stAfter.size);
   } catch {
     sessionDiskMtimes.delete(session.session_id);
+    sessionDiskSizes.delete(session.session_id);
   }
 }
 
@@ -499,12 +509,13 @@ async function loadSession(sessionId, reload = false) {
     if (err?.code === "ENOENT") {
       sessions.delete(id);
       sessionDiskMtimes.delete(id);
+      sessionDiskSizes.delete(id);
       return null;
     }
     if (reload) throw err;
     return cached;
   }
-  if (!reload && cached && sessionDiskMtimes.get(id) === st.mtimeMs) return cached;
+  if (!reload && cached && sessionDiskMtimes.get(id) === st.mtimeMs && sessionDiskSizes.get(id) === st.size) return cached;
   try {
     const raw = await fsp.readFile(fp, "utf8");
     const parsed = normalizeSessionRecord(JSON.parse(raw), id);
@@ -514,6 +525,7 @@ async function loadSession(sessionId, reload = false) {
     }
     sessions.set(id, parsed);
     sessionDiskMtimes.set(id, st.mtimeMs);
+    sessionDiskSizes.set(id, st.size);
     return parsed;
   } catch (error) {
     if (reload && error?.code !== "ENOENT") throw error;
@@ -1101,6 +1113,17 @@ function persistJob(job) {
   return next;
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
 async function loadJob(jobId) {
   if (jobs.has(jobId)) return jobs.get(jobId);
   const fp = jobFilePath(jobId);
@@ -1110,6 +1133,13 @@ async function loadJob(jobId) {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || !parsed.id) return null;
     if (parsed.status === "running") {
+      const ownedByLiveSibling =
+        Number.isInteger(parsed.ownerPid) &&
+        parsed.ownerPid !== process.pid &&
+        isProcessAlive(parsed.ownerPid);
+      if (ownedByLiveSibling) {
+        return parsed;
+      }
       parsed.status = "error";
       parsed.finishedAt = parsed.finishedAt || new Date().toISOString();
       parsed.error = "Server restarted before background task completed";
@@ -1485,6 +1515,8 @@ function getTools(config) {
           promptCacheKey: { type: ["boolean", "null"] },
           keepWarm: { type: ["boolean", "null"] },
           streamUsage: { type: ["boolean", "null"] },
+          noCache: { type: ["boolean", "null"] },
+          disabled: { type: ["boolean", "null"] },
           contextWindow: { type: ["integer", "null"] },
           defaultMaxTokens: { type: ["integer", "null"] },
           defaultReasoningEffort: { type: ["string", "null"] },
@@ -1790,14 +1822,47 @@ function splitGlobRoot(pattern) {
   const prefix = [];
   for (let i = 0; i < segs.length; i += 1) {
     if (hasGlobChars(segs[i])) {
+      const joined = prefix.length
+        ? prefix.length === 1 && /^[a-zA-Z]:$/.test(prefix[0])
+          ? `${prefix[0]}/`
+          : prefix.join("/") || "/"
+        : ".";
       return {
-        root: prefix.length ? prefix.join("/") || "/" : ".",
+        root: joined,
         relPattern: segs.slice(i).join("/"),
       };
     }
     prefix.push(segs[i]);
   }
   return { root: norm, relPattern: "" };
+}
+
+function fallbackGlobMatch(relPosix, globPattern) {
+  let rx = "^";
+  for (let i = 0; i < globPattern.length; i += 1) {
+    const ch = globPattern[i];
+    if (ch === "*") {
+      if (globPattern[i + 1] === "*") {
+        i += 1;
+        if (globPattern[i + 1] === "/") {
+          i += 1;
+          rx += "(?:.*/)?";
+        } else {
+          rx += ".*";
+        }
+      } else {
+        rx += "[^/]*";
+      }
+    } else if (ch === "?") {
+      rx += "[^/]";
+    } else if ("\\^$.|+()[]{}".includes(ch)) {
+      rx += `\\${ch}`;
+    } else {
+      rx += ch;
+    }
+  }
+  rx += "$";
+  return new RegExp(rx).test(relPosix);
 }
 
 function fileStamp(st) {
@@ -1845,7 +1910,10 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
         skipped.push({ path: specStr, reason: "glob_root_not_dir" });
         continue;
       }
-      const matcher = (relPosix) => path.matchesGlob(relPosix, relPattern);
+      const matcher = (relPosix) =>
+        typeof path.matchesGlob === "function"
+          ? path.matchesGlob(relPosix, relPattern)
+          : fallbackGlobMatch(relPosix, relPattern);
       await walkFilteredDir(absRoot, candidates, skipped, matcher, absRoot);
       continue;
     }
@@ -2253,89 +2321,184 @@ async function readSseStream(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf8");
   let buffer = "";
+  let eventDataLines = [];
   let content = "";
   let reasoning = "";
   let finishReason = null;
   let model = null;
   let usage = null;
+  let sawDone = false;
+  let completedStream = false;
 
-  const processLine = (rawLine) => {
-    const line = rawLine.trim();
-    if (!line.startsWith("data:")) return;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") return;
+  const processEventPayload = (payload) => {
+    const trimmed = payload.trim();
+    if (!trimmed) return;
+    if (trimmed === "[DONE]") {
+      sawDone = true;
+      completedStream = true;
+      return;
+    }
+    let chunk;
     try {
-      const chunk = JSON.parse(payload);
-      const errObj = chunk.error || chunk.response?.error || (chunk.type === "error" ? chunk : null);
-      if (errObj) {
-        const msg = errObj.message || JSON.stringify(errObj);
-        const sseErr = new Error(msg);
-        const status = Number(errObj.status ?? errObj.statusCode ?? errObj.code);
-        if (Number.isFinite(status)) sseErr.httpStatus = status;
-        const errType = String(errObj.type || errObj.code || "").toLowerCase();
-        if (
-          (Number.isFinite(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) ||
-          /invalid_request|authentication|permission|not_found|context_length|billing|insufficient_quota|content_filter|bad_request/i.test(
-            errType
-          ) ||
-          /invalid_request|context_length_exceeded|maximum context length|authentication|unauthorized|forbidden|invalid api key/i.test(
-            msg
-          )
-        ) {
-          sseErr.nonRetryable = true;
+      chunk = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    const errObj =
+      chunk.error ||
+      chunk.response?.error ||
+      (chunk.type === "error" ? chunk : null) ||
+      (chunk.type === "response.failed" ? { message: chunk.response?.incomplete_details?.reason || "Response failed" } : null);
+    if (errObj) {
+      const msg = errObj.message || JSON.stringify(errObj);
+      const sseErr = new Error(msg);
+      const status = Number(errObj.status ?? errObj.statusCode ?? errObj.code);
+      if (Number.isFinite(status)) sseErr.httpStatus = status;
+      const errType = String(errObj.type || errObj.code || "").toLowerCase();
+      if (
+        (Number.isFinite(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) ||
+        QUOTA_EXHAUSTED_RX.test(msg) ||
+        /invalid_request|authentication|permission|not_found|context_length|billing|insufficient_quota|content_filter|bad_request/i.test(
+          errType
+        ) ||
+        /invalid_request|context_length_exceeded|maximum context length|authentication|unauthorized|forbidden|invalid api key/i.test(
+          msg
+        )
+      ) {
+        sseErr.nonRetryable = true;
+        if (QUOTA_EXHAUSTED_RX.test(msg)) sseErr.providerQuotaDead = true;
+      }
+      throw sseErr;
+    }
+    if (chunk.model || chunk.response?.model) model = chunk.model || chunk.response.model;
+    usage = mergeResponseUsage(chunk, usage);
+    if (chunk.type === "response.output_text.delta" || chunk.type === "response.refusal.delta") {
+      if (typeof chunk.delta === "string") content += chunk.delta;
+    }
+    if (chunk.type === "response.reasoning_summary_text.delta" || chunk.type === "response.reasoning_text.delta") {
+      if (typeof chunk.delta === "string") reasoning += chunk.delta;
+    }
+    if (chunk.type === "response.completed" || chunk.type === "response.incomplete") {
+      const terminal = readResponsesOutput(chunk.response);
+      content = terminal.content || content;
+      finishReason = terminal.finishReason || (chunk.type === "response.completed" ? "stop" : "incomplete");
+      usage = mergeResponseUsage(chunk.response, usage);
+      sawDone = true;
+      completedStream = true;
+    }
+    const c = chunk.choices?.[0];
+    if (c) {
+      const delta = c.delta || {};
+      if (typeof delta.content === "string") {
+        content += delta.content;
+      } else if (Array.isArray(delta.content)) {
+        for (const part of delta.content) {
+          if (typeof part === "string") content += part;
+          else if (part && typeof part.text === "string") content += part.text;
         }
-        throw sseErr;
       }
-      if (chunk.model || chunk.response?.model) model = chunk.model || chunk.response.model;
-      usage = mergeResponseUsage(chunk, usage);
-      if (chunk.type === "response.output_text.delta" || chunk.type === "response.refusal.delta") {
-        if (typeof chunk.delta === "string") content += chunk.delta;
-      }
-      if (chunk.type === "response.completed" || chunk.type === "response.incomplete") {
-        const terminal = readResponsesOutput(chunk.response);
-        content = terminal.content || content;
-        finishReason = terminal.finishReason || (chunk.type === "response.completed" ? "stop" : "incomplete");
-        usage = mergeResponseUsage(chunk.response, usage);
-      }
-      const c = chunk.choices?.[0];
-      if (c) {
-        const delta = c.delta || {};
-        if (typeof delta.content === "string") content += delta.content;
-        const r = delta.reasoning ?? delta.reasoning_content;
-        if (typeof r === "string") reasoning += r;
-        if (c.finish_reason) finishReason = c.finish_reason;
-      }
-    } catch (e) {
-      if (e instanceof SyntaxError) return;
-      throw e;
+      const r = delta.reasoning ?? delta.reasoning_content;
+      if (typeof r === "string") reasoning += r;
+      if (c.finish_reason) finishReason = c.finish_reason;
     }
   };
 
+  const flushEvent = () => {
+    if (eventDataLines.length === 0) return;
+    const payload = eventDataLines.join("\n");
+    eventDataLines = [];
+    processEventPayload(payload);
+  };
+
+  const processLine = (rawLine) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      flushEvent();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    if (line.startsWith("data:")) {
+      const value = line.length > 5 && line[5] === " " ? line.slice(6) : line.slice(5);
+      // Fast-path: complete single-line JSON or [DONE] in gateways that omit blank event separators
+      if (eventDataLines.length === 0) {
+        const trimmed = value.trim();
+        if (trimmed === "[DONE]") {
+          processEventPayload(trimmed);
+          return;
+        }
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+          try {
+            JSON.parse(trimmed);
+            processEventPayload(trimmed);
+            return;
+          } catch {
+            // Multi-line JSON event; accumulate until blank line
+          }
+        }
+      }
+      eventDataLines.push(value);
+    }
+  };
+
+  const drainBufferLines = (final = false) => {
+    let i = 0;
+    let start = 0;
+    while (!completedStream && i < buffer.length) {
+      const ch = buffer.charCodeAt(i);
+      if (ch === 10) {
+        processLine(buffer.slice(start, i));
+        i += 1;
+        start = i;
+      } else if (ch === 13) {
+        if (i + 1 >= buffer.length && !final) break;
+        processLine(buffer.slice(start, i));
+        i += buffer.charCodeAt(i + 1) === 10 ? 2 : 1;
+        start = i;
+      } else {
+        i += 1;
+      }
+    }
+    buffer = buffer.slice(start);
+  };
+
   try {
-    while (true) {
+    while (!completedStream) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 1);
-        processLine(line);
-      }
+      drainBufferLines(false);
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split("\n")) {
-        processLine(line);
+    if (!completedStream) {
+      buffer += decoder.decode();
+      drainBufferLines(true);
+      if (buffer.length > 0 && !completedStream) {
+        processLine(buffer);
+        buffer = "";
       }
+      flushEvent();
+    } else {
+      void reader.cancel().catch(() => {});
     }
-    return { model, content, reasoning, finishReason, usage };
+    return { model, content, reasoning, finishReason, usage, sawDone };
   } catch (err) {
     await reader.cancel().catch(() => {});
     throw err;
   } finally {
     reader.releaseLock();
   }
+}
+
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal || typeof headerVal !== "string") return 0;
+  const trimmed = headerVal.trim();
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs > 0) return Math.min(60_000, Math.trunc(secs * 1000));
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at)) {
+    const delta = at - Date.now();
+    return delta > 0 ? Math.min(60_000, delta) : 0;
+  }
+  return 0;
 }
 
 // opts: { maxRetries, backoffBaseMs, jitter, slowSkipMs, slowMaxRetries, hasFallback, signal, dispatcher }
@@ -2353,6 +2516,7 @@ async function fetchWithRetries(url, options, opts = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const attemptStart = Date.now();
+    let retryAfterMs = 0;
     try {
       const reqOpts = dispatcher ? { ...options, signal, dispatcher } : { ...options, signal };
       const res = await fetch(url, reqOpts);
@@ -2362,12 +2526,19 @@ async function fetchWithRetries(url, options, opts = {}) {
         if (!sse.content && !sse.finishReason) {
           throw new Error("Gateway returned empty SSE stream (0 content, no finish_reason)");
         }
+        if (!sse.finishReason && !sse.sawDone) {
+          throw new Error("Gateway SSE stream ended prematurely without finish_reason or [DONE]");
+        }
         return { ok: true, status: res.status, sse };
       }
       const rawText = await res.text();
       if (res.ok) {
         return { ok: true, status: res.status, rawText };
       }
+      if (res.status === 429 && QUOTA_EXHAUSTED_RX.test(rawText)) {
+        return { ok: false, status: res.status, rawText, providerQuotaDead: true };
+      }
+      retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
       const elapsedMs = Date.now() - attemptStart;
       const isSlow = Boolean(slowSkipMs && elapsedMs > slowSkipMs);
       // Cap Cloudflare 524 (~100s origin timeout) and slow upstream errors so long timeouts don't burn 500s before falling back.
@@ -2398,11 +2569,13 @@ async function fetchWithRetries(url, options, opts = {}) {
       if (err?.nonRetryable || isAbortLike(err) || signal?.aborted || attempt >= errMaxRetries) {
         const wrapped = new Error(formatErrorWithCause(err));
         if (err?.httpStatus !== undefined) wrapped.httpStatus = err.httpStatus;
+        if (err?.providerQuotaDead) wrapped.providerQuotaDead = true;
         throw wrapped;
       }
     }
     try {
-      await sleepAbortable(backoffDelay(attempt, backoffBaseMs, jitter), signal);
+      const delayMs = Math.max(backoffDelay(attempt, backoffBaseMs, jitter), retryAfterMs);
+      await sleepAbortable(delayMs, signal);
     } catch (abortErr) {
       throw new Error(formatErrorWithCause(abortErr));
     }
@@ -2871,7 +3044,10 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
     const headroom = entry.contextWindow - estPromptTokens - 2048;
     const clampedHeadroom = Math.max(256, headroom);
     if (effectiveMaxTokens > clampedHeadroom) {
-      effectiveMaxTokens = Math.max(256, Math.floor(clampedHeadroom / 4096) * 4096);
+      effectiveMaxTokens =
+        clampedHeadroom >= 4096
+          ? Math.floor(clampedHeadroom / 4096) * 4096
+          : Math.max(256, Math.trunc(clampedHeadroom));
     }
   }
 
@@ -2887,7 +3063,8 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
   }
   if (typeof args.temperature === "number") body.temperature = args.temperature;
   if (!responses && entry.streamUsage !== false) body.stream_options = { include_usage: true };
-  if (entry.promptCacheKey === true && !entry.maxRequestBytes && !promptCacheKeyRejected.has(cacheCapabilityKey(entry, modelKey))) {
+  const wantPromptCacheKey = entry.promptCacheKey === true || (responses && entry.promptCacheKey !== false);
+  if (wantPromptCacheKey && !entry.maxRequestBytes && !promptCacheKeyRejected.has(cacheCapabilityKey(entry, modelKey))) {
     const cacheKey = derivePromptCacheKey(args, messages, fileMeta?.cacheAnchor);
     if (cacheKey) body.prompt_cache_key = cacheKey;
   }
@@ -3165,6 +3342,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     !entry.baseUrl ||
     !entry.apiKey ||
     !String(entry.apiKey).trim() ||
+    entry.noCache === true ||
     resolvedModelKey.endsWith("-free") ||
     String(entry?.model || "").toLowerCase().endsWith("-free") ||
     /eide\.pro/i.test(String(entry.baseUrl)) ||
@@ -3190,41 +3368,49 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     return;
   }
   const kaMessages = [...buildSessionMessages(fresh), { role: "user", content: "." }];
-  const body = {
-    model: entry.model || resolvedModelKey,
-    messages: kaMessages,
-    max_tokens: 1,
-    reasoning_effort: "low",
-    stream: false,
-  };
-  if (entry.promptCacheKey === true && !promptCacheKeyRejected.has(pk)) {
+  const kaIsResponses = gatewayApiType(entry) === "responses";
+  const body = kaIsResponses
+    ? { model: entry.model || resolvedModelKey, input: kaMessages, max_output_tokens: 16, stream: false, store: false }
+    : { model: entry.model || resolvedModelKey, messages: kaMessages, max_tokens: 1, stream: false };
+  const kaEffort = fresh.lastReasoningEffort || "low";
+  if (!reasoningEffortRejected.has(reasoningCapabilityKey(entry, resolvedModelKey, kaEffort))) {
+    if (kaIsResponses) body.reasoning = { effort: kaEffort };
+    else body.reasoning_effort = kaEffort;
+  }
+  const kaWantPromptCacheKey = entry.promptCacheKey === true || (kaIsResponses && entry.promptCacheKey !== false);
+  if (kaWantPromptCacheKey && !promptCacheKeyRejected.has(pk)) {
     const cacheKey = derivePromptCacheKey({ session_id: sessionId }, kaMessages, fresh.cacheAnchor);
     if (cacheKey) body.prompt_cache_key = cacheKey;
   }
   const baseUrl = entry.baseUrl.replace(/\/+$/, "");
+  const kaEndpoint = `${baseUrl}/${kaIsResponses ? "responses" : "chat/completions"}`;
   const startedAt = Date.now();
   let uncachedPing = false;
   try {
-    const res = await fetch(`${baseUrl}/chat/completions`, {
+    const res = await fetch(kaEndpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${entry.apiKey}`,
+        ...(entry.headers && typeof entry.headers === "object" ? entry.headers : {}),
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(KEEPALIVE_TIMEOUT_MS),
     });
-    const rawText = await res.text().catch(() => "");
     if (!res.ok) {
+      const rawText = await res.text().catch(() => "");
       if ((res.status === 400 || res.status === 422) && body.prompt_cache_key && /prompt_cache_key/i.test(rawText)) {
         promptCacheKeyRejected.add(pk);
         if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
         return;
       }
       if (res.status === 429) {
-        const retryAfterRaw = Number(res.headers.get("retry-after"));
-        const retryAfterMs =
-          Number.isFinite(retryAfterRaw) && retryAfterRaw > 0 ? Math.min(300_000, Math.trunc(retryAfterRaw * 1000)) : 0;
+        if (QUOTA_EXHAUSTED_RX.test(rawText)) {
+          keepaliveDead.add(pk);
+          if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+          return;
+        }
+        const retryAfterMs = Math.min(300_000, parseRetryAfterMs(res.headers.get("retry-after")));
         const cooldownMs = Math.max(retryAfterMs, Math.min(60_000, KEEPALIVE_INTERVAL_MS * 2));
         keepaliveCooldownUntil.set(pk, Date.now() + cooldownMs);
         if (keepaliveTimers.get(sessionId)?.token === token) {
@@ -3242,13 +3428,30 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
       if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
       return;
     }
-    let data = null;
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      // ignore non-JSON ok body
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    let usageObj = null;
+    let upstreamModel = entry.model || resolvedModelKey;
+    let finishReason = "?";
+    if (ct.includes("text/event-stream") && res.body) {
+      const sse = await readSseStream(res);
+      usageObj = sse.usage;
+      upstreamModel = sse.model || upstreamModel;
+      finishReason = sse.finishReason || "?";
+    } else {
+      const rawText = await res.text().catch(() => "");
+      let data = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        // ignore non-JSON ok body
+      }
+      usageObj = mergeResponseUsage(data);
+      upstreamModel = data?.model || upstreamModel;
+      finishReason =
+        data?.choices?.[0]?.finish_reason ??
+        (kaIsResponses ? readResponsesOutput(data).finishReason : null) ??
+        "?";
     }
-    const usageObj = mergeResponseUsage(data);
     const norm = normalizeUsage(usageObj);
     uncachedPing = !norm?.cacheEligible || norm.cachedTokens < norm.promptTokens * 0.5;
     const { pricing } = resolvePricing(entry);
@@ -3261,10 +3464,11 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
       turnIndex: Math.floor(fresh.messages.length / 2),
       gateway: gatewayHost(entry.baseUrl),
       fallbackFrom: null,
+      cacheKeyStatus: body.prompt_cache_key ? "sent" : "not_sent",
       source: "keepalive",
       jobId: null,
       model: resolvedModelKey,
-      upstreamModel: data?.model || entry.model || resolvedModelKey,
+      upstreamModel,
       hasUsage: Boolean(norm),
       promptTokens: norm?.promptTokens ?? 0,
       inputTokensKnown: norm?.inputTokensKnown ?? false,
@@ -3276,7 +3480,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
       reasoningTokens: norm?.reasoningTokens ?? 0,
       costUsd,
       tier,
-      finishReason: data?.choices?.[0]?.finish_reason ?? "?",
+      finishReason,
       elapsedSec,
     });
   } catch {
@@ -3306,7 +3510,7 @@ function armSessionKeepalive(session, prepared, callRes) {
     prepared?.modelKey ||
     "";
   const configured = (modelKey && prepared?.models?.[modelKey]) || prepared?.entry || null;
-  if (!configured?.baseUrl || gatewayApiType(configured) === "responses") return;
+  if (!configured?.baseUrl || configured.noCache === true) return;
   const apiKey = preferredGatewayKeys(prepared.config, configured, session.credentialId)[0];
   if (!apiKey) return;
   const entry = { ...configured, apiKey };
@@ -3321,8 +3525,15 @@ function armSessionKeepalive(session, prepared, callRes) {
   const budgetedPings = Math.min(KEEPALIVE_MAX_PINGS, Math.floor(KEEPALIVE_MAX_INPUT_TOKENS / estPromptTokens));
   if (budgetedPings < 1) return;
 
+  // Measure first keepalive delay from prefill start (subtract turn duration) so slow turns don't miss ~5m TTL;
+  // if the turn itself already exceeded 1.5x the keepalive interval, skip arming instead of burning uncached tokens.
+  const elapsedMs = Number.isFinite(callRes?._elapsedMs) ? Math.max(0, Math.trunc(callRes._elapsedMs)) : 0;
+  if (elapsedMs >= Math.round(KEEPALIVE_INTERVAL_MS * 1.5)) return;
+  const minFirstDelayMs = Math.min(5_000, Math.max(50, Math.floor(KEEPALIVE_INTERVAL_MS * 0.4)));
+  const adjustedFirstDelayMs = Math.max(minFirstDelayMs, KEEPALIVE_INTERVAL_MS - elapsedMs);
+
   const cooldownUntil = keepaliveCooldownUntil.get(pk) || 0;
-  const delayMs = cooldownUntil > Date.now() ? Math.max(KEEPALIVE_INTERVAL_MS, cooldownUntil - Date.now()) : KEEPALIVE_INTERVAL_MS;
+  const delayMs = cooldownUntil > Date.now() ? Math.max(adjustedFirstDelayMs, cooldownUntil - Date.now()) : adjustedFirstDelayMs;
   const token = Symbol("keepalive");
   scheduleKeepaliveStep(sessionId, modelKey, session.updatedAt, budgetedPings, token, delayMs);
 }
@@ -3335,62 +3546,101 @@ async function commitSessionTurn(prepared, callRes) {
     baseRevision, requestedModel, cacheAnchor,
   } = prepared.sessionMeta;
   const cleanAssistant = stripReasoningBlocks(callRes?._assistantContent ?? "");
-  // Avoid poisoning session history with an empty assistant turn (e.g. reasoning exhausted max_tokens).
-  if (!cleanAssistant) {
-    return reset ? null : await loadSession(session_id);
-  }
   const aliasCandidate = callRes?._actualModel;
   const actualModel =
     aliasCandidate && prepared.models?.[aliasCandidate] ? aliasCandidate : prepared.modelKey;
+  const preferredPrimary = prepared.sessionMeta?.previousModel || prepared.sessionMeta?.requestedModel || null;
+  const fallbackIsNoCache =
+    Boolean(callRes?._fallbackUsed) &&
+    Boolean(prepared.models?.[actualModel]?.noCache) &&
+    Boolean(preferredPrimary && prepared.models?.[preferredPrimary] && preferredPrimary !== actualModel);
+  const persistedModel = fallbackIsNoCache ? preferredPrimary : actualModel;
   const upstreamModel =
-    callRes?._usage?.upstreamModel || prepared.models?.[actualModel]?.model || actualModel;
+    callRes?._usage?.upstreamModel || prepared.models?.[persistedModel]?.model || persistedModel;
+  const lastReasoningEffort =
+    callRes?._reasoningEffort ?? prepared.plan?.effectiveReasoningEffort ?? null;
+
+  // Avoid poisoning session history with an empty assistant turn (e.g. reasoning exhausted max_tokens),
+  // but still persist a reset_session: true request so the new system/model is not silently dropped.
+  if (!cleanAssistant) {
+    if (!reset) return await loadSession(session_id);
+    const resetCandidate = {
+      session_id,
+      model: actualModel,
+      requestedModel,
+      upstreamModel,
+      credentialId: callRes?._credentialId ?? null,
+      cacheAnchor,
+      system: effectiveSystem ?? null,
+      messages: [],
+      attached_files: [],
+      attached_stamps: {},
+      cachedTokens: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const committedReset = await withSessionFileLock(session_id, async () => {
+      const latest = await loadSession(session_id, true);
+      if (sessionRevision(latest) !== baseRevision) return null;
+      await persistSession(resetCandidate);
+      sessions.set(session_id, resetCandidate);
+      return resetCandidate;
+    });
+    return committedReset;
+  }
 
   const committed = await withSessionFileLock(session_id, async () => {
     const latest = await loadSession(session_id, true);
     if (sessionRevision(latest) !== baseRevision) return null;
-    let session = reset ? null : latest;
-    if (!session) {
-      session = {
-        session_id,
-        model: actualModel,
-        upstreamModel,
-        system: effectiveSystem ?? null,
-        messages: [],
-        attached_files: [],
-        attached_stamps: {},
-        cachedTokens: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
-    }
-    session.model = actualModel;
-    session.requestedModel = requestedModel;
-    session.upstreamModel = upstreamModel;
-    session.credentialId = callRes?._credentialId ?? null;
-    session.cacheAnchor = cacheAnchor;
-    session.messages.push({ role: "user", content: userContent });
-    session.messages.push({ role: "assistant", content: cleanAssistant });
+    const base = reset ? null : latest;
+    const candidate = base
+      ? {
+          ...base,
+          messages: base.messages.slice(),
+          attached_files: base.attached_files.slice(),
+          attached_stamps: { ...(base.attached_stamps || {}) },
+        }
+      : {
+          session_id,
+          model: actualModel,
+          upstreamModel,
+          system: effectiveSystem ?? null,
+          messages: [],
+          attached_files: [],
+          attached_stamps: {},
+          cachedTokens: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+    candidate.model = persistedModel;
+    candidate.requestedModel = requestedModel;
+    candidate.upstreamModel = fallbackIsNoCache ? (base?.upstreamModel || upstreamModel) : upstreamModel;
+    candidate.credentialId = fallbackIsNoCache ? (base?.credentialId ?? null) : (callRes?._credentialId ?? null);
+    candidate.cacheAnchor = cacheAnchor;
+    candidate.lastReasoningEffort = lastReasoningEffort ?? candidate.lastReasoningEffort ?? null;
+    candidate.messages.push({ role: "user", content: userContent });
+    candidate.messages.push({ role: "assistant", content: cleanAssistant });
     // Files re-sent because they changed on disk: drop their stale specs so old ranges are not treated as current.
     const refreshed = new Set(refreshedFiles || []);
     if (refreshed.size > 0) {
-      session.attached_files = session.attached_files.filter(
+      candidate.attached_files = candidate.attached_files.filter(
         (s) => !refreshed.has(parseFileSpec(String(s).replace(/\\/g, "/")).filePath.toLowerCase())
       );
     }
-    session.attached_stamps = { ...(session.attached_stamps || {}), ...(stamps || {}) };
-    const existingKeys = new Set(session.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
+    candidate.attached_stamps = { ...(candidate.attached_stamps || {}), ...(stamps || {}) };
+    const existingKeys = new Set(candidate.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
     for (const fileEntry of newlyAttached) {
       const normEntry = String(fileEntry).replace(/\\/g, "/");
       if (!existingKeys.has(normEntry.toLowerCase())) {
-        session.attached_files.push(normEntry);
+        candidate.attached_files.push(normEntry);
         existingKeys.add(normEntry.toLowerCase());
       }
     }
-    session.cachedTokens = (Number(session.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
-    session.updatedAt = now;
-    sessions.set(session_id, session);
-    await persistSession(session);
-    return session;
+    candidate.cachedTokens = (Number(candidate.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
+    candidate.updatedAt = now;
+    await persistSession(candidate);
+    sessions.set(session_id, candidate);
+    return candidate;
   });
   if (!committed) {
     const message = "[Session history changed during the request. This answer was not added to the session.]";
@@ -3459,6 +3709,7 @@ async function invokeEntry(entry, modelKey, messages, args, config, ctx = {}) {
       if (typeof error?.message === "string") {
         error.message = error.message.replaceAll(apiKey, "[redacted]");
       }
+      error._failedApiKey = apiKey;
       if (error?.httpStatus !== 401 || index === keys.length - 1 || ctx.signal?.aborted) throw error;
     }
   }
@@ -3483,6 +3734,7 @@ async function invokeWithCredential(entry, modelKey, messages, args, config, ctx
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${entry.apiKey}`,
+      ...(entry.headers && typeof entry.headers === "object" ? entry.headers : {}),
     },
     body: serialized,
   };
@@ -3537,6 +3789,7 @@ async function invokeWithCredential(entry, modelKey, messages, args, config, ctx
     ctx: {
       ...ctx,
       cacheKeyStatus: finalBody.prompt_cache_key ? "sent" : body.prompt_cache_key ? "stripped" : "not_sent",
+      reasoningEffort: finalBody.reasoning_effort || finalBody.reasoning?.effort || null,
       inputBytes: Buffer.byteLength(serialized, "utf8"),
     },
   });
@@ -3551,10 +3804,12 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
         : "";
     const err = new Error(`Gateway HTTP ${result.status}: ${clean}${cf524Hint}`);
     err.httpStatus = result.status;
+    if (result.providerQuotaDead) err.providerQuotaDead = true;
     throw err;
   }
 
-  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const elapsedMs = Math.max(0, Date.now() - startedAt);
+  const elapsedSec = (elapsedMs / 1000).toFixed(1);
   let content = "";
   let reasoning = "";
   let finishReason = "?";
@@ -3663,6 +3918,8 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
     content: [{ type: "text", text: `${warning}${bodyText}${usage}` }],
     _usage: usageRecord,
     _assistantContent: stripReasoningBlocks(content),
+    _reasoningEffort: ctx.reasoningEffort ?? null,
+    _elapsedMs: elapsedMs,
   };
 }
 
@@ -3684,10 +3941,14 @@ function normalizeFallbackList(fb) {
 
 function enqueueFallbacks(key, models, queue, seen) {
   for (const next of normalizeFallbackList(models[key]?.fallbackModel)) {
-    if (!seen.has(next)) {
-      seen.add(next);
-      queue.push(next);
+    if (seen.has(next)) continue;
+    seen.add(next);
+    const target = models[next];
+    if (target && (target.disabled === true || target.enabled === false)) {
+      enqueueFallbacks(next, models, queue, seen);
+      continue;
     }
+    queue.push(next);
   }
 }
 
@@ -3808,6 +4069,8 @@ async function callExternalModel(args, opts = {}) {
           _spill: spilled,
           _assistantContent: res._assistantContent,
           _credentialId: res._credentialId,
+          _reasoningEffort: res._reasoningEffort ?? null,
+          _elapsedMs: res._elapsedMs ?? null,
           _actualModel: currentKey,
           _fallbackUsed: failures.length > 0,
           _providerDeadFallback: failures.length > 0 && deadProviders.size > 0,
@@ -3816,11 +4079,12 @@ async function callExternalModel(args, opts = {}) {
       } catch (err) {
         failures.push({ key: currentKey, message: String(err?.message || err) });
         if (controller.signal.aborted) break;
-        if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus)) {
+        if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus) || err?.providerQuotaDead) {
+          const failedEntry = err?._failedApiKey ? { ...currentEntry, apiKey: err._failedApiKey } : currentEntry;
           if (err?.httpStatus === 403) {
-            deadProviders.add(providerModelKey(currentEntry, currentKey));
+            deadProviders.add(providerModelKey(failedEntry, currentKey));
           } else {
-            deadProviders.add(providerKey(currentEntry));
+            deadProviders.add(providerKey(failedEntry));
           }
         }
         if (nextKey && models[nextKey] && isProviderOrModelDead(models[nextKey], nextKey, deadProviders)) {
@@ -3946,6 +4210,7 @@ function startBackgroundJob(args, prepared, sessionId = null) {
   const jobId = crypto.randomUUID().slice(0, 8);
   const job = {
     id: jobId,
+    ownerPid: process.pid,
     status: "running",
     startedAt: new Date().toISOString(),
     finishedAt: null,
@@ -4590,9 +4855,12 @@ async function handleRequest(msg) {
           if (parts.length > 1) entry.fallbackModel = parts;
           else if (parts.length === 1) entry.fallbackModel = parts[0];
         }
-        for (const option of ["streamUsage", "keepWarm", "promptCacheKey"]) {
+        for (const option of ["streamUsage", "keepWarm", "promptCacheKey", "noCache", "disabled"]) {
           if (typeof args[option] === "boolean") entry[option] = args[option];
           else if (args[option] === undefined && typeof prev[option] === "boolean") entry[option] = prev[option];
+        }
+        if (prev.headers && typeof prev.headers === "object" && !Array.isArray(prev.headers)) {
+          entry.headers = { ...prev.headers };
         }
         if (args.pricing === undefined) {
           if (prev.pricing !== undefined) entry.pricing = prev.pricing;
@@ -4756,6 +5024,7 @@ async function handleRequest(msg) {
           hasApiKey: gatewayKeys(config, v).length > 0,
           pricing: formatPricing(resolvePricing(v).pricing) || null,
           description: v.description,
+          disabled: v.disabled === true || v.enabled === false,
           isDefault: k === config.defaultModel,
           server_started_at: SESSION_STARTED_AT,
         }));

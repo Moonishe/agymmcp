@@ -535,7 +535,8 @@ async function main() {
     args.reset_session !== true &&
     !modelKey.toLowerCase().endsWith("-free") &&
     !String(entry?.model || "").toLowerCase().endsWith("-free") &&
-    !entry?.maxRequestBytes
+    !entry?.maxRequestBytes &&
+    !entry?.noCache
   ) {
     const autoId = deriveAutoSessionId(payload);
     const autoSession = autoId ? loadSessionSafe(autoId) : null;
