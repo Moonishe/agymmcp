@@ -10,8 +10,10 @@ Summon external models cleanly while preserving the conversation prefix with a s
 ## Quick Routing
 - **Small prompt (`< 8 KB`)**: `ask_external_model` with `gpt-6.2-sol-free` or `gpt-6.2-astra-free` (fast & free, strict `8 KB` limit).
 - **Medium/large code review or multi-turn audit**: `start_external_task` with models that have reported cache hits (`qwen4-max`, `glm-5.4`, `deepseek-v4.1-flash-1017`) or `claude-opus-5-5`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gemini-4-neon` (`reasoning_effort`: `low` | `medium` | `high` | `xhigh` | `max`; `wait_seconds: 135`, or `wait_seconds: 0` for parallel fan-out + `get_external_task`). Reserve `subq-savant-1.4` for one-shot large tasks unless current telemetry shows useful cache hits.
-- **Always pass 1 persistent `session_id` per reviewer lane**:
-  - Reuse one stable `session_id` per reviewer lane across all stages of a multi-stage pipeline (never `stage1-*` / `stage2-*` one-shot IDs). Cache retention and hit rates vary by route. Keep the route stable and compare reported follow-up hits.
+- **Always pass 1 persistent `session_id` per reviewer lane = `<repo>-<model>`** (or `<scope>-<model>`, e.g. `backend-astra`, `oxigram-fable`):
+  - ❌ `backend-audit-astra` → `backend-rereview-astra` → `monolith-store-astra` (per-stage IDs cold-start the prefix cache at 0 history every stage). ✅ Reuse `backend-astra` for all stages, re-reviews, and follow-up sub-topics on the same repo.
+  - Copy `session=<id>` from the previous response's usage footer (or run `manage_external_session({ action: "list" })`). If a response contains `[cold-session: sibling lane "X" exists ...]`, send the next stage to `X`.
+  - Use a new `session_id` only for a different model, a concurrent parallel job, a different repo, or `reset_session`. For long histories, use `manage_external_session({ action: "compact" })` instead of creating a new ID.
   - For parallel fan-outs over the same codebase, pass identical sorted `file_paths` so sibling shards share the canonical file-first Turn-1 prefix.
   - Keep `system` fixed on Turn 1. Omit `model` on a continuation to use the last successful alias. Pass an explicit alias to change routes.
   - Pass compact `path:start-end` slices (found via `agy-fast` `quick_outline` / `batch_search` or `agy-turbo` `astOutline`). Unchanged files deduplicate automatically; modified files auto-refresh.

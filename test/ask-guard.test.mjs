@@ -608,7 +608,18 @@ describe("hooks/ask-guard.mjs", () => {
       );
       assert.equal(defaultOnOut.decision, "allow");
       const autoId = defaultOnOut.overwrite?.session_id;
-      assert.match(autoId, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
+      assert.match(autoId, /^auto-my-cool_repo-gpt-6\.2-sol-[a-f0-9]{20}-chat$/);
+
+      // Different models in the same workspace & conversation derive distinct autoSession IDs (no collision)
+      const otherModelOut = runAutoGuard(
+        "sync",
+        { model: "gpt-low-default", prompt: "A".repeat(2500) },
+        baseEnv,
+        { cwd: repoDir }
+      );
+      assert.equal(otherModelOut.decision, "allow");
+      assert.match(otherModelOut.overwrite?.session_id, /^auto-my-cool_repo-gpt-low-default-[a-f0-9]{20}-chat$/);
+      assert.notEqual(otherModelOut.overwrite?.session_id, autoId);
 
       const disabledOut = runAutoGuard(
         "sync",
@@ -760,8 +771,8 @@ describe("hooks/ask-guard.mjs", () => {
         autoEnv,
         { cwd: repoDir, conversation_id: "lane-beta" }
       );
-      assert.match(convA.overwrite?.session_id, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
-      assert.match(convB.overwrite?.session_id, /^auto-my-cool_repo-[a-f0-9]{20}-chat$/);
+      assert.match(convA.overwrite?.session_id, /^auto-my-cool_repo-gpt-6\.2-sol-[a-f0-9]{20}-chat$/);
+      assert.match(convB.overwrite?.session_id, /^auto-my-cool_repo-gpt-6\.2-sol-[a-f0-9]{20}-chat$/);
       assert.notEqual(convA.overwrite?.session_id, convB.overwrite?.session_id);
 
       // 6. Keep both normal and oversized histories. The server validates the full prompt budget.
@@ -836,6 +847,249 @@ describe("hooks/ask-guard.mjs", () => {
       assert.equal(staleReset.overwrite?.reset_session, undefined);
     } finally {
       await fsp.rm(autoTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("uses attached_meta sha256 for slice-level dedup/shift and preserves existing session lastReasoningEffort without downgrade", async () => {
+    const metaTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-meta-"));
+    const metaSessions = path.join(metaTmp, "sessions");
+    await fsp.mkdir(metaSessions, { recursive: true });
+    const env = { EXTERNAL_MODELS_CONFIG_PATH: configPath, EXTERNAL_MODELS_SESSIONS_DIR: metaSessions };
+
+    try {
+      const { sha256Text } = await import("../dist/file-diff.mjs");
+      const largeSrc = path.join(metaTmp, "large.rs");
+      // 200 lines * ~250 chars = ~50KB total (> 40KB sync cap if re-attached!)
+      const lines = Array.from({ length: 200 }, (_, i) => `pub fn func_${i + 1}() -> &'static str { "${"x".repeat(210)}" }`);
+      await fsp.writeFile(largeSrc, lines.join("\n") + "\n");
+      const normPath = path.resolve(largeSrc).replace(/\\/g, "/").toLowerCase();
+      const slice1to170Text = lines.slice(0, 170).join("\n");
+      const sliceSha = sha256Text(slice1to170Text);
+
+      // Modify line 195 on disk (far away from 1-170), changing file size & mtime
+      const editedLines = [...lines];
+      editedLines[194] = `pub fn func_195_modified() -> &'static str { "${"y".repeat(260)}" }`;
+      await fsp.writeFile(largeSrc, editedLines.join("\n") + "\n");
+
+      await fsp.writeFile(
+        path.join(metaSessions, "meta-slice-sess.json"),
+        JSON.stringify({
+          session_id: "meta-slice-sess",
+          model: "gpt-6.2-sol",
+          lastReasoningEffort: "high",
+          messages: [
+            { role: "user", content: "Turn 1" },
+            { role: "assistant", content: "Reply 1" },
+          ],
+          attached_files: [`${normPath}:1-170`],
+          attached_stamps: { [normPath]: "1:1" },
+          attached_meta: {
+            [normPath]: {
+              slices: {
+                "1-170": {
+                  start: 1,
+                  end: 170,
+                  stamp: "1:1",
+                  sha256: sliceSha,
+                },
+              },
+            },
+          },
+        })
+      );
+
+      // 1. Unchanged 42KB slice 1-170 (even though line 195 changed on disk) is skipped via sha256 -> ALLOWED!
+      const unchangedSlice = runGuard(
+        "sync",
+        { session_id: "meta-slice-sess", file_paths: [`${largeSrc}:1-170`], prompt: "Inspect slice again" },
+        env
+      );
+      assert.equal(unchangedSlice.decision, "allow", "Unchanged slice verified by sha256 must not falsely trigger 40KB deny");
+
+      // 2. Pure line shift (+5 lines at top -> slice is now 6-175): estimated as compact shift marker (~200B), not 42KB -> ALLOWED!
+      const shiftedLines = ["// 1", "// 2", "// 3", "// 4", "// 5", ...editedLines];
+      await fsp.writeFile(largeSrc, shiftedLines.join("\n") + "\n");
+      const shiftedSlice = runGuard(
+        "sync",
+        { session_id: "meta-slice-sess", file_paths: [`${largeSrc}:6-175`], prompt: "Inspect shifted slice" },
+        env
+      );
+      assert.equal(shiftedSlice.decision, "allow", "Pure shifted slice should be estimated as tiny shift marker");
+
+      // 3. Existing session with lastReasoningEffort: "high" does NOT downgrade reasoning_effort to "medium" on 15KB sync prompt,
+      //    and enforces high max_tokens floor (32768) when effort is omitted.
+      const keepEffort = runGuard(
+        "sync",
+        { session_id: "meta-slice-sess", prompt: "P".repeat(15_000), max_tokens: 16384 },
+        env
+      );
+      assert.equal(keepEffort.decision, "allow");
+      assert.equal(
+        keepEffort.overwrite?.reasoning_effort,
+        undefined,
+        "Must not downgrade reasoning_effort away from session lastReasoningEffort='high'"
+      );
+      assert.equal(keepEffort.overwrite?.max_tokens, 32768, "max_tokens floor must respect pinned high effort");
+
+      // 4. Explicit reasoning_effort: "high" on existing session with lastReasoningEffort: "high" is also NOT downgraded
+      const keepExplicitHigh = runGuard(
+        "sync",
+        { session_id: "meta-slice-sess", reasoning_effort: "high", prompt: "P".repeat(15_000) },
+        env
+      );
+      assert.equal(keepExplicitHigh.decision, "allow");
+      assert.equal(keepExplicitHigh.overwrite?.reasoning_effort, undefined);
+
+      // 5. Payload >= 40KB on existing session STILL denies and redirects to start_external_task
+      const hugeDeny = runGuard(
+        "sync",
+        { session_id: "meta-slice-sess", prompt: "P".repeat(42_000) },
+        env
+      );
+      assert.equal(hugeDeny.decision, "deny");
+      assert.match(hugeDeny.reason, /start_external_task/);
+    } finally {
+      await fsp.rm(metaTmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reuse guard denies once when a warm sibling lane exists, allows on repeat and respects all exclusions", async () => {
+    const reuseTmp = await fsp.mkdtemp(path.join(os.tmpdir(), "ext-guard-reuse-"));
+    const reuseSessions = path.join(reuseTmp, "sessions");
+    const reuseJobs = path.join(reuseTmp, "jobs");
+    await fsp.mkdir(reuseSessions, { recursive: true });
+    await fsp.mkdir(reuseJobs, { recursive: true });
+    const env = {
+      EXTERNAL_MODELS_CONFIG_PATH: configPath,
+      EXTERNAL_MODELS_SESSIONS_DIR: reuseSessions,
+      EXTERNAL_MODELS_JOBS_DIR: reuseJobs,
+    };
+
+    try {
+      // Seed warm session "backend-audit-sol" owned by chat-A
+      const warmPath = path.join(reuseSessions, "backend-audit-sol.json");
+      await fsp.writeFile(
+        warmPath,
+        JSON.stringify({
+          session_id: "backend-audit-sol",
+          model: "gpt-6.2-sol",
+          lastPromptTokens: 29_000,
+          messages: [
+            { role: "user", content: "Stage 1 audit" },
+            { role: "assistant", content: "Findings" },
+          ],
+          attached_files: [path.join(sampleDir, "big.ts").replace(/\\/g, "/").toLowerCase()],
+          updatedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+        })
+      );
+
+      // Register ownership via an allowed call on the existing session in chat-A
+      const ownCall = runGuard(
+        "async",
+        { session_id: "backend-audit-sol", model: "gpt-6.2-sol", prompt: "follow-up" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(ownCall.decision, "allow");
+
+      // (a) New per-stage session in same chat & model -> deny with sibling id, NO overwrite.session_id
+      const firstDeny = runGuard(
+        "async",
+        { session_id: "backend-rereview-sol", model: "gpt-6.2-sol", prompt: "stage 2" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(firstDeny.decision, "deny");
+      assert.match(firstDeny.reason, /backend-audit-sol/);
+      assert.match(firstDeny.reason, /same chat/);
+      assert.equal(firstDeny.overwrite, undefined);
+
+      // (b) Repeat exact same call -> allow
+      const repeatAllow = runGuard(
+        "async",
+        { session_id: "backend-rereview-sol", model: "gpt-6.2-sol", prompt: "stage 2" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(repeatAllow.decision, "allow");
+
+      // (c) wait_seconds: 0 (parallel fan-out) -> allow
+      const fanOutAllow = runGuard(
+        "async",
+        { session_id: "backend-shard2-sol", model: "gpt-6.2-sol", prompt: "shard 2", wait_seconds: 0 },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(fanOutAllow.decision, "allow");
+
+      // (d) Different model -> allow
+      const diffModelAllow = runGuard(
+        "async",
+        { session_id: "backend-rereview-low", model: "gpt-low-default", prompt: "stage 2" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(diffModelAllow.decision, "allow");
+
+      // (d2) dry_run, reset_session, *-free, EXTERNAL_MODELS_REUSE_GUARD=0 -> allow
+      assert.equal(
+        runGuard("async", { session_id: "backend-dry-sol", model: "gpt-6.2-sol", prompt: "x", dry_run: true }, env, { conversation_id: "chat-A" }).decision,
+        "allow"
+      );
+      assert.equal(
+        runGuard("async", { session_id: "backend-reset-sol", model: "gpt-6.2-sol", prompt: "x", reset_session: true }, env, { conversation_id: "chat-A" }).decision,
+        "allow"
+      );
+      assert.equal(
+        runGuard("sync", { session_id: "backend-free-sol", model: "gpt-6.2-sol-free", prompt: "x" }, env, { conversation_id: "chat-A" }).decision,
+        "allow"
+      );
+      assert.equal(
+        runGuard(
+          "async",
+          { session_id: "backend-disabled-sol", model: "gpt-6.2-sol", prompt: "x" },
+          { ...env, EXTERNAL_MODELS_REUSE_GUARD: "0" },
+          { conversation_id: "chat-A" }
+        ).decision,
+        "allow"
+      );
+
+      // (d3) Different chat (chat-B) does not match chat-A's owned session -> allow
+      const otherChatAllow = runGuard(
+        "async",
+        { session_id: "backend-rereview-other", model: "gpt-6.2-sol", prompt: "x" },
+        env,
+        { conversation_id: "chat-B" }
+      );
+      assert.equal(otherChatAllow.decision, "allow");
+
+      // (f) Sibling is busy (running job in JOBS_DIR) -> allow
+      const runningJobPath = path.join(reuseJobs, "11223344.json");
+      await fsp.writeFile(
+        runningJobPath,
+        JSON.stringify({ id: "11223344", status: "running", sessionId: "backend-audit-sol" })
+      );
+      const busyAllow = runGuard(
+        "async",
+        { session_id: "backend-busy-sol", model: "gpt-6.2-sol", prompt: "x" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(busyAllow.decision, "allow");
+      await fsp.unlink(runningJobPath);
+
+      // (e) Sibling older than 3h -> allow
+      const fourHoursAgo = new Date(Date.now() - 4 * 60 * 60 * 1000);
+      await fsp.utimes(warmPath, fourHoursAgo, fourHoursAgo);
+      const staleAllow = runGuard(
+        "async",
+        { session_id: "backend-stale-sol", model: "gpt-6.2-sol", prompt: "x" },
+        env,
+        { conversation_id: "chat-A" }
+      );
+      assert.equal(staleAllow.decision, "allow");
+    } finally {
+      await fsp.rm(reuseTmp, { recursive: true, force: true });
     }
   });
 });

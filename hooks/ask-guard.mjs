@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isSensitiveAttachment, repositoryRoot } from "../dist/attachment-policy.mjs";
+import { normalizeLf, sha256Text } from "../dist/file-diff.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH =
@@ -39,6 +40,16 @@ const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const AUTO_SESSION_ENABLED = !["0", "false", "off", "no"].includes(
   (process.env.EXTERNAL_MODELS_AUTO_SESSION || "1").trim().toLowerCase()
 );
+const REUSE_GUARD_ENABLED = !["0", "false", "off", "no"].includes(
+  (process.env.EXTERNAL_MODELS_REUSE_GUARD || "1").trim().toLowerCase()
+);
+const STATE_BASE_DIR = path.dirname(path.resolve(SESSIONS_DIR));
+const SESSION_OWNERS_FILE = path.join(STATE_BASE_DIR, "session-owners.json");
+const REUSE_NUDGES_FILE = path.join(STATE_BASE_DIR, "reuse-nudges.json");
+const SIBLING_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+const STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const SIBLING_STOP_WORDS_RX =
+  /^(?:audit|review|rereview|recheck|fix|fixes|check|pass\d*|part\d*|phase\d*|stage\d*|step\d*|p\d+|v\d+|final|new|tmp|temp|test|chat|auto|lane|session|model|\d+)$/i;
 const FAIL_OPEN = JSON.stringify({ decision: "allow" });
 const DENY_REASON =
   "Use start_external_task (adaptive wait_seconds: 135; call get_external_task only if status is running)";
@@ -194,10 +205,11 @@ function estimateDirBytes(
   return { bytes, fileCount };
 }
 
-// Mirrors server dedup: skips specs already attached in the session (exact, full-file, or covered by a wider range)
-// unless the file changed on disk since it was attached (server re-sends it, so it must be counted).
-function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps = null) {
+// Mirrors server dedup: skips specs already attached in the session (exact, full-file, covered by a wider range,
+// or content-unchanged slice/file via attached_meta sha256) unless the requested content actually changed on disk.
+function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps = null, attachedMeta = null, opts = {}) {
   if (!Array.isArray(filePaths)) return { bytes: 0, fileCount: 0 };
+  const freeze = opts.freeze === true;
   const attachedSet = new Set(
     (Array.isArray(alreadyAttached) ? alreadyAttached : [])
       .map((s) => String(s || "").trim().replace(/\\/g, "/").toLowerCase())
@@ -211,6 +223,7 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
     attachedRanges.get(rm[1]).push({ start: Number(rm[2]), end: Number(rm[3]) });
   }
   const stamps = attachedStamps && typeof attachedStamps === "object" ? attachedStamps : null;
+  const metaMap = attachedMeta && typeof attachedMeta === "object" && !Array.isArray(attachedMeta) ? attachedMeta : null;
   const changedOnDisk = (filePath, normAbs) => {
     const stored = stamps?.[normAbs];
     if (typeof stored !== "string" || !stored) return false;
@@ -221,6 +234,12 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
       return false;
     }
   };
+  const stampMatchesOrLegacy = (entry, curStamp) => {
+    if (!entry) return false;
+    if (entry.stamp && curStamp && entry.stamp === curStamp) return true;
+    if (!entry.stamp && !entry.sha256) return true;
+    return false;
+  };
   let bytes = 0;
   let fileCount = 0;
   for (const spec of filePaths) {
@@ -228,18 +247,67 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
     if (!raw) continue;
     const m = /^(.+):(\d+)-(\d+)$/.exec(raw);
     const filePath = m ? m[1] : raw;
-    if (attachedSet.size > 0 && (m || !/[*?[\]{}]/.test(filePath))) {
+    let preReadLines = null;
+    if ((attachedSet.size > 0 || metaMap) && (m || !/[*?[\]{}]/.test(filePath))) {
       try {
         const normAbs = path.resolve(filePath).replace(/\\/g, "/").toLowerCase();
         const start = m ? Math.max(1, Number(m[2])) : null;
         const end = m ? Math.max(start, Number(m[3])) : null;
-        const covered =
-          attachedSet.has(normAbs) ||
-          (m &&
-            (attachedSet.has(`${normAbs}:${start}-${end}`) ||
-              (attachedRanges.get(normAbs) || []).some((r) => r.start <= start && end <= r.end)));
-        if (covered && !changedOnDisk(filePath, normAbs)) {
-          continue;
+        const metaEntry = metaMap?.[normAbs] || null;
+        if (metaEntry) {
+          const st = fs.statSync(filePath);
+          const curStamp = `${st.size}:${Math.trunc(st.mtimeMs)}`;
+          const prevFull = metaEntry.full || null;
+          const prevSlices = metaEntry.slices && typeof metaEntry.slices === "object" ? metaEntry.slices : null;
+          if (!m) {
+            if (prevFull) {
+              if (freeze || stampMatchesOrLegacy(prevFull, curStamp)) continue;
+              if (prevFull.sha256 && st.size <= 2 * 1024 * 1024) {
+                const text = fs.readFileSync(filePath, "utf8");
+                if (sha256Text(text) === prevFull.sha256) continue;
+              }
+            }
+          } else {
+            const coveringSlices = prevSlices
+              ? Object.values(prevSlices).filter((s) => s && s.start <= start && end <= s.end)
+              : [];
+            if (freeze && (prevFull || coveringSlices.length > 0)) continue;
+            if (
+              (prevFull && stampMatchesOrLegacy(prevFull, curStamp)) ||
+              coveringSlices.some((s) => stampMatchesOrLegacy(s, curStamp))
+            ) {
+              continue;
+            }
+            if (prevSlices && st.size <= 5 * 1024 * 1024 && !BINARY_EXTS.has(path.extname(filePath).toLowerCase())) {
+              const normText = normalizeLf(fs.readFileSync(filePath, "utf8"));
+              preReadLines = normText.split("\n");
+              if (start > preReadLines.length) continue;
+              const clampedEnd = Math.min(end, preReadLines.length);
+              const sliceKey = `${start}-${clampedEnd}`;
+              const sliceNorm = preReadLines.slice(start - 1, clampedEnd).join("\n");
+              const curSha = sha256Text(sliceNorm);
+              if (prevSlices[sliceKey]?.sha256 && prevSlices[sliceKey].sha256 === curSha) {
+                continue;
+              }
+              const targetSpan = clampedEnd - start;
+              const shifted = Object.values(prevSlices).some(
+                (s) => s && s.sha256 === curSha && (s.end - s.start) === targetSpan && s.start !== start
+              );
+              if (shifted) {
+                bytes += 200;
+                continue;
+              }
+            }
+          }
+        } else if (attachedSet.size > 0) {
+          const covered =
+            attachedSet.has(normAbs) ||
+            (m &&
+              (attachedSet.has(`${normAbs}:${start}-${end}`) ||
+                (attachedRanges.get(normAbs) || []).some((r) => r.start <= start && end <= r.end)));
+          if (covered && (freeze || !changedOnDisk(filePath, normAbs))) {
+            continue;
+          }
         }
       } catch {
         // fall through to normal estimation
@@ -283,8 +351,8 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
         const start = Math.max(1, Number(m[2]));
         const end = Math.max(start, Number(m[3]));
         const lines = Math.max(1, end - start + 1);
-        if (stat.size <= 5 * 1024 * 1024) {
-          const allLines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+        if (preReadLines || stat.size <= 5 * 1024 * 1024) {
+          const allLines = preReadLines || fs.readFileSync(filePath, "utf8").split(/\r?\n/);
           const sliceText = allLines
             .slice(start - 1, end)
             .map((line, i) => `${start + i}: ${line}`)
@@ -319,7 +387,7 @@ function slugifySessionPart(raw, fallback) {
   return cleaned || fallback;
 }
 
-function deriveAutoSessionId(payload) {
+function deriveAutoSessionId(payload, modelKey = "") {
   const conversation = payload?.conversation_id || payload?.conversationId || payload?.session_id ||
     payload?.transcriptPath || payload?.transcript_path || "";
   if (typeof conversation !== "string" || !conversation.trim()) return null;
@@ -339,9 +407,216 @@ function deriveAutoSessionId(payload) {
     }
   }
   if (process.platform === "win32") canonical = canonical.toLowerCase();
-  const scope = crypto.createHash("sha256").update(JSON.stringify([canonical, conversation.trim()])).digest("hex").slice(0, 20);
+  const modelSlug = slugifySessionPart(modelKey, "").slice(0, 20).replace(/[^a-z0-9]+$/g, "");
+  const scope = crypto
+    .createHash("sha256")
+    .update(JSON.stringify([canonical, conversation.trim(), modelSlug || ""]))
+    .digest("hex")
+    .slice(0, 20);
   const repo = slugifySessionPart(path.basename(root), "workspace").slice(0, 20).replace(/[^a-z0-9]+$/g, "");
-  return `auto-${repo || "workspace"}-${scope}-chat`;
+  return modelSlug
+    ? `auto-${repo || "workspace"}-${modelSlug}-${scope}-chat`
+    : `auto-${repo || "workspace"}-${scope}-chat`;
+}
+
+function getConversationId(payload) {
+  const raw =
+    payload?.conversation_id ||
+    payload?.conversationId ||
+    payload?.transcriptPath ||
+    payload?.transcript_path ||
+    "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function readJsonState(fp) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonState(fp, obj) {
+  try {
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.writeFileSync(fp, JSON.stringify(obj), "utf8");
+  } catch {
+    // non-fatal state write error
+  }
+}
+
+function recordSessionOwner(sessionId, convId, modelKey) {
+  if (!sessionId || !convId) return;
+  const now = Date.now();
+  const owners = readJsonState(SESSION_OWNERS_FILE);
+  for (const [k, v] of Object.entries(owners)) {
+    if (!v || typeof v.ts !== "number" || now - v.ts > STATE_TTL_MS) {
+      delete owners[k];
+    }
+  }
+  owners[sessionId] = { conv: convId, model: modelKey || "", ts: now };
+  writeJsonState(SESSION_OWNERS_FILE, owners);
+}
+
+function normalizeSiblingFilePath(spec) {
+  if (typeof spec !== "string") return "";
+  const stripped = spec.trim().replace(/:\d+(?:-\d+)?$/, "");
+  if (!stripped) return "";
+  return path.resolve(stripped).replace(/\\/g, "/").toLowerCase();
+}
+
+function siblingDirPath(normPath) {
+  if (!normPath) return "";
+  const idx = normPath.lastIndexOf("/");
+  if (idx <= 0) return "";
+  const dir = normPath.slice(0, idx);
+  if (/^[a-z]:?$/i.test(dir)) return "";
+  return dir;
+}
+
+function significantSessionTokens(id, modelKey = "") {
+  const modelTokens = new Set(
+    String(modelKey || "")
+      .toLowerCase()
+      .split(/[-_.]+/)
+      .filter((t) => t.length >= 2)
+  );
+  const out = new Set();
+  for (const tok of String(id || "").toLowerCase().split(/[-_.]+/)) {
+    if (tok.length < 2) continue;
+    if (SIBLING_STOP_WORDS_RX.test(tok)) continue;
+    if (modelTokens.has(tok)) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+function getBusySessionIdsSync() {
+  const busy = new Set();
+  try {
+    const now = Date.now();
+    const names = fs.readdirSync(JOBS_DIR);
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(JOBS_DIR, name);
+      try {
+        const st = fs.statSync(fp);
+        if (now - st.mtimeMs > 2 * 60 * 60 * 1000) continue;
+        const j = JSON.parse(fs.readFileSync(fp, "utf8"));
+        if (j && j.status === "running") {
+          if (j.sessionId) busy.add(j.sessionId);
+          if (j.chatSessionId) busy.add(j.chatSessionId);
+        }
+      } catch {
+        // ignore unreadable job
+      }
+    }
+  } catch {
+    // ignore missing JOBS_DIR
+  }
+  return busy;
+}
+
+function findWarmSiblingSession(requestedSessionId, modelKey, allFileSpecs, convId) {
+  if (!requestedSessionId || !modelKey) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(SESSIONS_DIR);
+  } catch {
+    return null;
+  }
+  const now = Date.now();
+  const busy = getBusySessionIdsSync();
+  const owners = readJsonState(SESSION_OWNERS_FILE);
+
+  const reqFiles = new Set();
+  const reqDirs = new Set();
+  for (const spec of allFileSpecs || []) {
+    const p = normalizeSiblingFilePath(spec);
+    if (!p) continue;
+    reqFiles.add(p);
+    const d = siblingDirPath(p);
+    if (d) reqDirs.add(d);
+  }
+  const reqTokens = significantSessionTokens(requestedSessionId, modelKey);
+
+  let best = null;
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const candId = name.slice(0, -5);
+    if (!candId || candId === requestedSessionId || busy.has(candId)) continue;
+    if (fs.existsSync(path.join(SESSIONS_DIR, `${candId}.lock`))) continue;
+
+    const ownerInfo = owners[candId];
+    if (convId && ownerInfo?.conv && ownerInfo.conv !== convId) {
+      continue;
+    }
+
+    const fp = path.join(SESSIONS_DIR, name);
+    let st;
+    try {
+      st = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    if (now - st.mtimeMs >= SIBLING_MAX_AGE_MS) continue;
+
+    let cand;
+    try {
+      cand = JSON.parse(fs.readFileSync(fp, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!cand || typeof cand !== "object") continue;
+    const turns = Array.isArray(cand.messages) ? Math.floor(cand.messages.length / 2) : 0;
+    if (turns < 1) continue;
+    if (cand.model !== modelKey && cand.requestedModel !== modelKey) continue;
+
+    const sameChat = Boolean(convId && ownerInfo?.conv && ownerInfo.conv === convId);
+    let matched = sameChat;
+
+    if (!matched && reqFiles.size > 0 && Array.isArray(cand.attached_files) && cand.attached_files.length > 0) {
+      for (const spec of cand.attached_files) {
+        const p = normalizeSiblingFilePath(spec);
+        if (!p) continue;
+        if (reqFiles.has(p)) {
+          matched = true;
+          break;
+        }
+        const d = siblingDirPath(p);
+        if (d && reqDirs.has(d)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched && reqTokens.size > 0) {
+      const candTokens = significantSessionTokens(candId, modelKey);
+      for (const t of reqTokens) {
+        if (candTokens.has(t)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) continue;
+
+    const updatedTs = cand.updatedAt ? Date.parse(cand.updatedAt) : st.mtimeMs;
+    const refTs = Number.isFinite(updatedTs) ? updatedTs : st.mtimeMs;
+    if (!best || (sameChat && !best.sameChat) || (sameChat === best.sameChat && refTs > best._ts)) {
+      best = {
+        id: candId,
+        turns,
+        lastPromptTokens: Number(cand.lastPromptTokens) || 0,
+        ageMin: Math.max(0, Math.round((now - refTs) / 60_000)),
+        sameChat,
+        _ts: refTs,
+      };
+    }
+  }
+  return best;
 }
 
 function parseNumericToken(val) {
@@ -498,10 +773,17 @@ async function main() {
   const rawPromptBytes = typeof args.prompt === "string" ? Buffer.byteLength(args.prompt, "utf8") : 0;
   const promptBytes = typeof args.prompt === "string" ? Buffer.byteLength(JSON.stringify(args.prompt), "utf8") : 0;
   const systemBytes = effectiveSystem ? Buffer.byteLength(JSON.stringify(effectiveSystem), "utf8") : 0;
+  const allFileSpecs = [
+    ...(Array.isArray(args.pinned_files) ? args.pinned_files : []),
+    ...(Array.isArray(args.file_paths) ? args.file_paths : []),
+  ];
+  const freezeAttachments = args.attachment_mode === "freeze";
   const attachEst = estimateAttachmentBytes(
-    args.file_paths,
+    allFileSpecs,
     existingSession?.attached_files,
-    existingSession?.attached_stamps
+    existingSession?.attached_stamps,
+    existingSession?.attached_meta,
+    { freeze: freezeAttachments }
   );
   let fileCount = attachEst.fileCount;
   const attachBytes = attachEst.bytes;
@@ -525,20 +807,65 @@ async function main() {
   }
 
   // Auto-session_id injection for prefix-cache reuse across turns (default on; set EXTERNAL_MODELS_AUTO_SESSION=0 to disable)
+  const convId = getConversationId(payload);
   const parsedAsyncWait = mode === "async" ? parseNumericToken(args.wait_seconds) : null;
-  const autoSessionModeOk =
-    mode === "sync" || (mode === "async" && (parsedAsyncWait === null || parsedAsyncWait.num !== 0));
+  const isParallelFanOut = mode === "async" && parsedAsyncWait !== null && parsedAsyncWait.num === 0;
+  const autoSessionModeOk = mode === "sync" || (mode === "async" && !isParallelFanOut);
+  const isFreeOrNoCache =
+    modelKey.toLowerCase().endsWith("-free") ||
+    String(entry?.model || "").toLowerCase().endsWith("-free") ||
+    Boolean(entry?.maxRequestBytes) ||
+    Boolean(entry?.noCache);
+
+  // One-time deny when creating a new explicit session_id while a warm free sibling lane exists
+  if (
+    REUSE_GUARD_ENABLED &&
+    (mode === "sync" || mode === "async") &&
+    !dryRun &&
+    hasExplicitSessionId &&
+    !existingSession &&
+    args.reset_session !== true &&
+    !isParallelFanOut &&
+    !isFreeOrNoCache
+  ) {
+    const requestedSessionId = String(args.session_id).trim();
+    const sibling = findWarmSiblingSession(requestedSessionId, modelKey, allFileSpecs, convId);
+    if (sibling) {
+      const now = Date.now();
+      const nudges = readJsonState(REUSE_NUDGES_FILE);
+      for (const [k, ts] of Object.entries(nudges)) {
+        if (typeof ts !== "number" || now - ts > STATE_TTL_MS) {
+          delete nudges[k];
+        }
+      }
+      const nudgeKey = `${convId || "no-conv"}::${requestedSessionId}`;
+      const prevNudge = nudges[nudgeKey];
+      if (!(typeof prevNudge === "number" && now - prevNudge < SIBLING_MAX_AGE_MS)) {
+        nudges[nudgeKey] = now;
+        writeJsonState(REUSE_NUDGES_FILE, nudges);
+        const promptPart =
+          sibling.lastPromptTokens > 0 ? `, ~${Math.round(sibling.lastPromptTokens / 1000)}K prompt` : "";
+        const chatPart = sibling.sameChat ? ", same chat" : "";
+        process.stdout.write(
+          JSON.stringify({
+            decision: "deny",
+            reason: `Session "${requestedSessionId}" is new, but lane "${sibling.id}" (same model${chatPart}, ${sibling.turns} turn${sibling.turns === 1 ? "" : "s"}${promptPart}, ${sibling.ageMin}m ago) is warm. Reuse session_id:"${sibling.id}" (send the new stage as the next prompt). If a separate lane is intended, repeat this exact call.`,
+          })
+        );
+        return;
+      }
+    }
+  }
+
+  let matchedAutoSession = null;
   if (
     AUTO_SESSION_ENABLED &&
     autoSessionModeOk &&
     !hasExplicitSessionId &&
     args.reset_session !== true &&
-    !modelKey.toLowerCase().endsWith("-free") &&
-    !String(entry?.model || "").toLowerCase().endsWith("-free") &&
-    !entry?.maxRequestBytes &&
-    !entry?.noCache
+    !isFreeOrNoCache
   ) {
-    const autoId = deriveAutoSessionId(payload);
+    const autoId = deriveAutoSessionId(payload, modelKey);
     const autoSession = autoId ? loadSessionSafe(autoId) : null;
     const isTinyOneOff = rawPromptBytes < 2048 && fileCount === 0;
     if (autoId && (autoSession || !isTinyOneOff)) {
@@ -548,12 +875,19 @@ async function main() {
       if (!systemConflicts) {
         overwrite.session_id = autoId;
         if (autoSession) {
+          matchedAutoSession = autoSession;
           estRequestBytes += estimateSessionHistoryBytes(autoSession);
-          if (fileCount > 0 && Array.isArray(autoSession.attached_files) && autoSession.attached_files.length > 0) {
+          if (
+            fileCount > 0 &&
+            ((Array.isArray(autoSession.attached_files) && autoSession.attached_files.length > 0) ||
+              (autoSession.attached_meta && Object.keys(autoSession.attached_meta).length > 0))
+          ) {
             const autoAttachEst = estimateAttachmentBytes(
-              args.file_paths,
+              allFileSpecs,
               autoSession.attached_files,
-              autoSession.attached_stamps
+              autoSession.attached_stamps,
+              autoSession.attached_meta,
+              { freeze: freezeAttachments }
             );
             const savedAttachBytes = Math.max(0, attachBytes - autoAttachEst.bytes);
             fileCount = autoAttachEst.fileCount;
@@ -587,24 +921,30 @@ async function main() {
     return;
   }
 
+  const pinnedEffortRaw = existingSession?.lastReasoningEffort || matchedAutoSession?.lastReasoningEffort || "";
+  const pinnedEffort = typeof pinnedEffortRaw === "string" ? pinnedEffortRaw.trim().toLowerCase() : "";
+
   if (mode === "sync" || mode === "manage") {
     if (totalBytes >= 40_000 || ((effort === "xhigh" || effort === "max") && fileCount > 0)) {
       process.stdout.write(JSON.stringify({ decision: "deny", reason: DENY_REASON }));
       return;
     }
 
-    if (effort === "xhigh" || effort === "max") {
-      overwrite.reasoning_effort = totalBytes >= 12_000 || fileCount >= 2 ? "medium" : "high";
-    } else if (effort === "high" && (totalBytes >= 12_000 || fileCount >= 2)) {
-      overwrite.reasoning_effort = "medium";
-    } else if (!effort && (totalBytes >= 6_000 || fileCount >= 2)) {
-      overwrite.reasoning_effort = "medium";
+    // Do not downgrade reasoning_effort away from an existing session's pinned lastReasoningEffort (preserves KV cache bucket).
+    if (!pinnedEffort) {
+      if (effort === "xhigh" || effort === "max") {
+        overwrite.reasoning_effort = totalBytes >= 12_000 || fileCount >= 2 ? "medium" : "high";
+      } else if (effort === "high" && (totalBytes >= 12_000 || fileCount >= 2)) {
+        overwrite.reasoning_effort = "medium";
+      } else if (!effort && (totalBytes >= 6_000 || fileCount >= 2)) {
+        overwrite.reasoning_effort = "medium";
+      }
     }
   }
 
   const defaultEffortRaw = entry?.defaultReasoningEffort || config?.defaultReasoningEffort || "";
   const defaultEffort = typeof defaultEffortRaw === "string" ? defaultEffortRaw.trim().toLowerCase() : "";
-  const effectiveEffort = overwrite.reasoning_effort || effort || defaultEffort;
+  const effectiveEffort = overwrite.reasoning_effort || effort || pinnedEffort || defaultEffort;
   const parsedMaxTokens = mode === "manage" ? null : parseNumericToken(args.max_tokens);
   if (parsedMaxTokens !== null) {
     if (effectiveEffort !== "low") {
@@ -627,6 +967,14 @@ async function main() {
       overwrite.max_tokens = fallbackMax;
     } else if (parsedMaxTokens.wasString) {
       overwrite.max_tokens = parsedMaxTokens.num;
+    }
+  }
+
+  if (convId && (mode === "sync" || mode === "async")) {
+    const effectiveSessionId =
+      overwrite.session_id || (hasExplicitSessionId ? String(args.session_id).trim() : "");
+    if (effectiveSessionId) {
+      recordSessionOwner(effectiveSessionId, convId, modelKey);
     }
   }
 

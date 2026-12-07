@@ -6,6 +6,18 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { gitIgnoredAttachments, isSensitiveAttachment } from "./attachment-policy.mjs";
+import {
+  MAX_SNAPSHOT_FILE_BYTES,
+  computeUnifiedDiff,
+  deleteSessionSnapshots,
+  formatDiffBlock,
+  getMaxDiffChain,
+  normalizeLf,
+  readSessionSnapshots,
+  sha256Text,
+  shouldFallbackToFull,
+  writeSessionSnapshots,
+} from "./file-diff.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH =
@@ -94,6 +106,7 @@ const keepaliveTimers = new Map();
 const keepaliveDead = new Set();
 const keepaliveCooldownUntil = new Map();
 const promptCacheKeyRejected = new Set();
+const promptCacheRetentionRejected = new Set();
 const reasoningEffortRejected = new Set();
 const SESSION_ID_RX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 let lastSessionPruneAt = 0;
@@ -371,6 +384,201 @@ async function withSessionFileLock(sessionId, fn, opts = {}) {
   }
 }
 
+function normalizeMetaEntry(raw, isSlice = false) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const intOrNull = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
+  const strOrNull = (v) => (typeof v === "string" && v.length > 0 ? v : null);
+  const out = {
+    stamp: strOrNull(raw.stamp),
+    sha256: strOrNull(raw.sha256),
+    totalLines: intOrNull(raw.totalLines),
+    bytes: intOrNull(raw.bytes),
+    baseMsgIdx: intOrNull(raw.baseMsgIdx),
+    lastMsgIdx: intOrNull(raw.lastMsgIdx),
+    diffChainLen: intOrNull(raw.diffChainLen) ?? 0,
+    diffMsgIdxs: Array.isArray(raw.diffMsgIdxs)
+      ? raw.diffMsgIdxs.filter((n) => typeof n === "number" && Number.isInteger(n) && n >= 0)
+      : [],
+    snapshotKey: strOrNull(raw.snapshotKey),
+    anchorSnapshotKey: strOrNull(raw.anchorSnapshotKey),
+    anchorSha256: strOrNull(raw.anchorSha256),
+  };
+  if (isSlice) {
+    const start = intOrNull(raw.start);
+    const end = intOrNull(raw.end);
+    if (!start || !end || start < 1 || end < start) return null;
+    out.start = start;
+    out.end = end;
+  }
+  return out;
+}
+
+function synthesizeAttachedMeta(attachedFiles, attachedStamps) {
+  const meta = {};
+  const stamps = attachedStamps && typeof attachedStamps === "object" ? attachedStamps : {};
+  for (const rawSpec of Array.isArray(attachedFiles) ? attachedFiles : []) {
+    const cleaned = String(rawSpec || "").trim().replace(/\\/g, "/");
+    if (!cleaned) continue;
+    const parsed = parseFileSpec(cleaned);
+    const fk = parsed.filePath.replace(/\\/g, "/").toLowerCase();
+    if (!fk) continue;
+    if (!meta[fk]) meta[fk] = {};
+    const stamp = typeof stamps[fk] === "string" && stamps[fk] ? stamps[fk] : null;
+    if (parsed.start !== null && parsed.end !== null) {
+      if (!meta[fk].slices) meta[fk].slices = {};
+      const key = `${parsed.start}-${parsed.end}`;
+      meta[fk].slices[key] = {
+        start: parsed.start,
+        end: parsed.end,
+        stamp,
+        sha256: null,
+        totalLines: null,
+        bytes: null,
+        baseMsgIdx: null,
+        lastMsgIdx: null,
+        diffChainLen: 0,
+        diffMsgIdxs: [],
+        snapshotKey: null,
+        anchorSnapshotKey: null,
+        anchorSha256: null,
+      };
+    } else {
+      meta[fk].full = {
+        stamp,
+        sha256: null,
+        totalLines: null,
+        bytes: null,
+        baseMsgIdx: null,
+        lastMsgIdx: null,
+        diffChainLen: 0,
+        diffMsgIdxs: [],
+        snapshotKey: null,
+        anchorSnapshotKey: null,
+        anchorSha256: null,
+      };
+    }
+  }
+  return meta;
+}
+
+function normalizeAttachedMeta(rawMeta, attachedFiles, attachedStamps) {
+  if (rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta) && Object.keys(rawMeta).length > 0) {
+    const out = {};
+    for (const [k, v] of Object.entries(rawMeta)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const fk = String(k).replace(/\\/g, "/").toLowerCase();
+      if (!fk) continue;
+      const entry = {};
+      if (v.full) {
+        const nf = normalizeMetaEntry(v.full, false);
+        if (nf) entry.full = nf;
+      }
+      if (v.slices && typeof v.slices === "object" && !Array.isArray(v.slices)) {
+        const slices = {};
+        for (const [sk, sv] of Object.entries(v.slices)) {
+          const ns = normalizeMetaEntry(sv, true);
+          if (ns) slices[`${ns.start}-${ns.end}`] = ns;
+        }
+        if (Object.keys(slices).length > 0) entry.slices = slices;
+      }
+      if (entry.full || entry.slices) out[fk] = entry;
+    }
+    if (Object.keys(out).length > 0) return out;
+  }
+  return synthesizeAttachedMeta(attachedFiles, attachedStamps);
+}
+
+function cloneAttachedMeta(meta) {
+  const out = {};
+  if (!meta || typeof meta !== "object") return out;
+  for (const [fk, v] of Object.entries(meta)) {
+    if (!v || typeof v !== "object") continue;
+    const entry = {};
+    if (v.full) {
+      entry.full = { ...v.full, diffMsgIdxs: Array.isArray(v.full.diffMsgIdxs) ? [...v.full.diffMsgIdxs] : [] };
+    }
+    if (v.slices && typeof v.slices === "object") {
+      const slices = {};
+      for (const [sk, sv] of Object.entries(v.slices)) {
+        slices[sk] = { ...sv, diffMsgIdxs: Array.isArray(sv.diffMsgIdxs) ? [...sv.diffMsgIdxs] : [] };
+      }
+      if (Object.keys(slices).length > 0) entry.slices = slices;
+    }
+    if (entry.full || entry.slices) out[fk] = entry;
+  }
+  return out;
+}
+
+function collectActiveSnapshotKeys(attachedMeta) {
+  const keys = new Set();
+  if (!attachedMeta || typeof attachedMeta !== "object") return keys;
+  for (const entry of Object.values(attachedMeta)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.full?.snapshotKey) keys.add(entry.full.snapshotKey);
+    if (entry.full?.anchorSnapshotKey) keys.add(entry.full.anchorSnapshotKey);
+    if (entry.slices && typeof entry.slices === "object") {
+      for (const s of Object.values(entry.slices)) {
+        if (s?.snapshotKey) keys.add(s.snapshotKey);
+        if (s?.anchorSnapshotKey) keys.add(s.anchorSnapshotKey);
+      }
+    }
+  }
+  return keys;
+}
+
+function pruneEvictedSnapshotKeys(attachedMeta, keptKeys) {
+  if (!attachedMeta || typeof attachedMeta !== "object" || !(keptKeys instanceof Set)) return;
+  const check = (e) => {
+    if (!e) return;
+    if (e.snapshotKey && !keptKeys.has(e.snapshotKey)) e.snapshotKey = null;
+    if (e.anchorSnapshotKey && !keptKeys.has(e.anchorSnapshotKey)) e.anchorSnapshotKey = null;
+  };
+  for (const entry of Object.values(attachedMeta)) {
+    if (!entry || typeof entry !== "object") continue;
+    check(entry.full);
+    if (entry.slices) {
+      for (const s of Object.values(entry.slices)) check(s);
+    }
+  }
+}
+
+function syncLegacyFieldsFromMeta(attachedMeta, prevAttachedFiles = []) {
+  // Preserve original casing for known paths where possible
+  const displayByKey = new Map();
+  for (const raw of Array.isArray(prevAttachedFiles) ? prevAttachedFiles : []) {
+    const cleaned = String(raw || "").trim().replace(/\\/g, "/");
+    if (!cleaned) continue;
+    const parsed = parseFileSpec(cleaned);
+    const fk = parsed.filePath.toLowerCase();
+    if (!displayByKey.has(fk)) displayByKey.set(fk, parsed.filePath);
+  }
+  const files = [];
+  const stamps = {};
+  for (const [fk, entry] of Object.entries(attachedMeta || {})) {
+    if (!entry || typeof entry !== "object") continue;
+    const displayPath = displayByKey.get(fk) || fk;
+    if (entry.full) {
+      files.push(displayPath);
+      if (entry.full.stamp) stamps[fk] = entry.full.stamp;
+    }
+    if (entry.slices && typeof entry.slices === "object") {
+      const sliceEntries = Object.values(entry.slices);
+      for (const s of sliceEntries) {
+        files.push(`${displayPath}:${s.start}-${s.end}`);
+      }
+      if (!entry.full && sliceEntries.length > 0) {
+        const distinctStamps = [...new Set(sliceEntries.map((s) => s.stamp).filter(Boolean))];
+        if (distinctStamps.length === 1) {
+          stamps[fk] = distinctStamps[0];
+        } else if (distinctStamps.length > 1) {
+          stamps[fk] = distinctStamps[0];
+        }
+      }
+    }
+  }
+  return { attached_files: files, attached_stamps: stamps };
+}
+
 function normalizeSessionRecord(raw, fallbackId) {
   if (!raw || typeof raw !== "object") return null;
   const sid = typeof raw.session_id === "string" && raw.session_id.trim() ? raw.session_id.trim() : fallbackId;
@@ -390,6 +598,7 @@ function normalizeSessionRecord(raw, fallbackId) {
       if (typeof v === "string" && v) attachedStamps[String(k).replace(/\\/g, "/").toLowerCase()] = v;
     }
   }
+  const attachedMeta = normalizeAttachedMeta(raw.attached_meta, attachedFiles, attachedStamps);
   let model = typeof raw.model === "string" ? raw.model : "";
   if (model) {
     try {
@@ -413,18 +622,35 @@ function normalizeSessionRecord(raw, fallbackId) {
       typeof raw.lastReasoningEffort === "string" && raw.lastReasoningEffort.trim()
         ? raw.lastReasoningEffort.trim().toLowerCase()
         : null,
+    lastPromptTokens:
+      Number.isFinite(Number(raw.lastPromptTokens)) && Number(raw.lastPromptTokens) >= 0
+        ? Math.trunc(Number(raw.lastPromptTokens))
+        : 0,
     upstreamModel: typeof raw.upstreamModel === "string" && raw.upstreamModel ? raw.upstreamModel : null,
     system: typeof raw.system === "string" && raw.system.length > 0 ? raw.system : null,
     messages,
     attached_files: attachedFiles,
     attached_stamps: attachedStamps,
+    attached_meta: attachedMeta,
     cachedTokens: Number.isFinite(Number(raw.cachedTokens)) && Number(raw.cachedTokens) >= 0 ? Math.trunc(Number(raw.cachedTokens)) : 0,
+    totalPromptTokens: Number.isFinite(Number(raw.totalPromptTokens)) && Number(raw.totalPromptTokens) >= 0 ? Math.trunc(Number(raw.totalPromptTokens)) : 0,
+    lastCachedTokens: Number.isFinite(Number(raw.lastCachedTokens)) && Number(raw.lastCachedTokens) >= 0 ? Math.trunc(Number(raw.lastCachedTokens)) : 0,
     createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
     updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now,
   };
 }
 
 function summarizeSession(s) {
+  const updatedTs = s.updatedAt ? Date.parse(s.updatedAt) : NaN;
+  const ageMinutes = Number.isFinite(updatedTs)
+    ? Math.max(0, Math.round((Date.now() - updatedTs) / 60_000))
+    : null;
+  const cachedTokens = Number(s.cachedTokens) || 0;
+  const totalPromptTokens = Number(s.totalPromptTokens) || 0;
+  const lastPromptTokens = Number(s.lastPromptTokens) || 0;
+  const lastCachedTokens = Number(s.lastCachedTokens) || 0;
+  const cacheRatePct = totalPromptTokens > 0 ? Math.round((cachedTokens / totalPromptTokens) * 1000) / 10 : null;
+  const lastCacheRatePct = lastPromptTokens > 0 ? Math.round((lastCachedTokens / lastPromptTokens) * 1000) / 10 : null;
   return {
     session_id: s.session_id,
     model: s.model,
@@ -434,10 +660,174 @@ function summarizeSession(s) {
     messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
     attachedFilesCount: Array.isArray(s.attached_files) ? s.attached_files.length : 0,
     attached_files: Array.isArray(s.attached_files) ? [...s.attached_files] : [],
-    cachedTokens: Number(s.cachedTokens) || 0,
+    cachedTokens,
+    totalPromptTokens,
+    cacheRatePct,
+    lastPromptTokens,
+    lastCachedTokens,
+    lastCacheRatePct,
+    ageMinutes,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
   };
+}
+
+const SIBLING_SESSION_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+const SIBLING_STOP_WORDS_RX =
+  /^(?:audit|review|rereview|recheck|fix|fixes|check|pass\d*|part\d*|phase\d*|stage\d*|step\d*|p\d+|v\d+|final|new|tmp|temp|test|chat|auto|lane|session|model|\d+)$/i;
+
+function normalizeSiblingFilePath(spec) {
+  if (typeof spec !== "string") return "";
+  const stripped = spec.trim().replace(/:\d+(?:-\d+)?$/, "");
+  if (!stripped) return "";
+  return stripped.replace(/\\/g, "/").toLowerCase();
+}
+
+function siblingDirPath(normPath) {
+  if (!normPath) return "";
+  const idx = normPath.lastIndexOf("/");
+  if (idx <= 0) return "";
+  const dir = normPath.slice(0, idx);
+  // Skip bare drive roots like "c:" or "/"
+  if (/^[a-z]:?$/i.test(dir)) return "";
+  return dir;
+}
+
+function significantSessionTokens(id, modelKey = "") {
+  const modelTokens = new Set(
+    String(modelKey || "")
+      .toLowerCase()
+      .split(/[-_.]+/)
+      .filter((t) => t.length >= 2)
+  );
+  const out = new Set();
+  for (const tok of String(id || "").toLowerCase().split(/[-_.]+/)) {
+    if (tok.length < 2) continue;
+    if (SIBLING_STOP_WORDS_RX.test(tok)) continue;
+    if (modelTokens.has(tok)) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+function getBusySessionIds() {
+  const busy = new Set();
+  for (const sid of sessionLocks.keys()) busy.add(sid);
+  for (const j of jobs.values()) {
+    if (j && j.status === "running") {
+      if (j.sessionId) busy.add(j.sessionId);
+      if (j.chatSessionId) busy.add(j.chatSessionId);
+    }
+  }
+  try {
+    const now = Date.now();
+    const names = fs.readdirSync(JOBS_DIR);
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(JOBS_DIR, name);
+      try {
+        const st = fs.statSync(fp);
+        if (now - st.mtimeMs > 2 * 60 * 60 * 1000) continue;
+        const j = JSON.parse(fs.readFileSync(fp, "utf8"));
+        if (j && j.status === "running") {
+          if (j.sessionId) busy.add(j.sessionId);
+          if (j.chatSessionId) busy.add(j.chatSessionId);
+        }
+      } catch {
+        // ignore unreadable job file
+      }
+    }
+  } catch {
+    // ignore missing JOBS_DIR
+  }
+  return busy;
+}
+
+function findSiblingSessions(sessionId, modelKey, fileMeta) {
+  if (!sessionId || !modelKey) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(SESSIONS_DIR);
+  } catch {
+    return [];
+  }
+  const now = Date.now();
+  const busy = getBusySessionIds();
+  const reqFiles = new Set();
+  const reqDirs = new Set();
+  for (const spec of fileMeta?.newlyAttached || []) {
+    const p = normalizeSiblingFilePath(spec);
+    if (!p) continue;
+    reqFiles.add(p);
+    const d = siblingDirPath(p);
+    if (d) reqDirs.add(d);
+  }
+  const reqTokens = significantSessionTokens(sessionId, modelKey);
+  const siblings = [];
+
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const candId = name.slice(0, -5);
+    if (!candId || candId === sessionId || busy.has(candId)) continue;
+    const fp = path.join(SESSIONS_DIR, name);
+    let st;
+    try {
+      st = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    if (now - st.mtimeMs >= SIBLING_SESSION_MAX_AGE_MS) continue;
+    let cand;
+    try {
+      cand = JSON.parse(fs.readFileSync(fp, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!cand || typeof cand !== "object") continue;
+    const turns = Array.isArray(cand.messages) ? Math.floor(cand.messages.length / 2) : 0;
+    if (turns < 1) continue;
+    if (cand.model !== modelKey && cand.requestedModel !== modelKey) continue;
+
+    let matched = false;
+    if (reqFiles.size > 0 && Array.isArray(cand.attached_files) && cand.attached_files.length > 0) {
+      for (const spec of cand.attached_files) {
+        const p = normalizeSiblingFilePath(spec);
+        if (!p) continue;
+        if (reqFiles.has(p)) {
+          matched = true;
+          break;
+        }
+        const d = siblingDirPath(p);
+        if (d && reqDirs.has(d)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched && reqTokens.size > 0) {
+      const candTokens = significantSessionTokens(candId, modelKey);
+      for (const t of reqTokens) {
+        if (candTokens.has(t)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) continue;
+
+    const updatedTs = cand.updatedAt ? Date.parse(cand.updatedAt) : st.mtimeMs;
+    const refTs = Number.isFinite(updatedTs) ? updatedTs : st.mtimeMs;
+    siblings.push({
+      id: candId,
+      turns,
+      lastPromptTokens: Number(cand.lastPromptTokens) || 0,
+      ageMin: Math.max(0, Math.round((now - refTs) / 60_000)),
+      _ts: refTs,
+    });
+  }
+
+  siblings.sort((a, b) => b._ts - a._ts);
+  return siblings.slice(0, 3).map(({ _ts, ...rest }) => rest);
 }
 
 function sessionRevision(session) {
@@ -454,12 +844,14 @@ async function persistSession(session) {
     credentialId: session.credentialId,
     cacheAnchor: session.cacheAnchor,
     ...(session.lastReasoningEffort ? { lastReasoningEffort: session.lastReasoningEffort } : {}),
+    ...(session.lastPromptTokens > 0 ? { lastPromptTokens: session.lastPromptTokens } : {}),
     revision,
     ...(session.upstreamModel ? { upstreamModel: session.upstreamModel } : {}),
     system: session.system ?? null,
     messages: session.messages,
     attached_files: session.attached_files,
     attached_stamps: session.attached_stamps || {},
+    attached_meta: session.attached_meta || {},
     cachedTokens: Number(session.cachedTokens) || 0,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
@@ -646,6 +1038,7 @@ async function pruneExpiredSessions(ttlMs = SESSION_TTL_MS, opts = {}) {
             } catch (err) {
               if (err?.code !== "ENOENT") throw err;
             }
+            await deleteSessionSnapshots(SESSIONS_DIR, id);
             return { pruned: true, active: false };
           },
           { waitMs: 1 }
@@ -894,31 +1287,98 @@ async function compactSession(sessionId, opts = {}) {
       }
 
       const preservedMsgs = [...anchor, ...recent];
-      let keepFiles = Array.isArray(session.attached_files) ? [...session.attached_files] : [];
-      let keptFileKeys = new Set();
-      if (keepFiles.length > 0) {
-        const preservedFileKeys = new Set();
-        const fileHeaderRx =
-          /^=== FILE:\s+(.+?)(?:\s+\((?:lines\s+\d+-\d+\s+of\s+\d+(?:,\s*UPDATED since earlier turn)?|UPDATED since earlier turn)\))?\s+===$/gm;
-        for (const m of preservedMsgs) {
-          const text = String(m?.content || "");
-          let match;
-          while ((match = fileHeaderRx.exec(text)) !== null) {
-            const rawLabel = match[1].trim();
-            if (!rawLabel) continue;
-            preservedFileKeys.add(path.resolve(rawLabel).replace(/\\/g, "/").toLowerCase());
-            preservedFileKeys.add(rawLabel.replace(/\\/g, "/").toLowerCase());
+      const delta = 2 - older.length; // compactedPair always has length 2
+      const preservedFullFileKeys = new Set();
+      // Only FULL file blocks (not unified diff or SHIFTED markers) establish a standalone base for legacy entries without baseMsgIdx.
+      const fullFileHeaderRx =
+        /^=== FILE:\s+(.+?)(?:\s+\((?:lines\s+\d+-\d+\s+of\s+\d+(?:,\s*UPDATED since earlier turn)?|UPDATED since earlier turn)\))?\s+===$/gm;
+      for (const m of preservedMsgs) {
+        const text = String(m?.content || "");
+        let match;
+        while ((match = fullFileHeaderRx.exec(text)) !== null) {
+          const rawLabel = match[1].trim();
+          if (!rawLabel) continue;
+          preservedFullFileKeys.add(path.resolve(rawLabel).replace(/\\/g, "/").toLowerCase());
+          preservedFullFileKeys.add(rawLabel.replace(/\\/g, "/").toLowerCase());
+        }
+      }
+
+      const compactAttachedMeta = (metaObj, snapsObj) => {
+        const nextMeta = {};
+        const processOne = (entry, fk) => {
+          if (!entry) return null;
+          if (entry.baseMsgIdx === null || entry.baseMsgIdx === undefined) {
+            return preservedFullFileKeys.has(fk) ? { ...entry } : null;
+          }
+          const baseIdx = entry.baseMsgIdx;
+          const lastIdx = typeof entry.lastMsgIdx === "number" ? entry.lastMsgIdx : baseIdx;
+          const diffIdxs = Array.isArray(entry.diffMsgIdxs) ? entry.diffMsgIdxs : [];
+          // Case A: base file itself was in `older` (compacted away) -> drop even if a recent diff remains
+          if (baseIdx >= bodyStart && baseIdx < splitIdx) {
+            return null;
+          }
+          // Case B: base is in Turn-1 anchor (`baseIdx < bodyStart`), check if any diff fell into `older`
+          const droppedDiffs = diffIdxs.filter((idx) => idx >= bodyStart && idx < splitIdx);
+          const recentDiffs = diffIdxs.filter((idx) => idx >= splitIdx);
+          const lastInOlder = lastIdx >= bodyStart && lastIdx < splitIdx;
+          if (baseIdx < bodyStart && (lastInOlder || droppedDiffs.length > 0)) {
+            // If a diff in `recent` depended on a dropped middle diff in `older`, drop to force a clean full resync
+            if (recentDiffs.length > 0) {
+              return null;
+            }
+            // All dropped diffs were in `older` and none in `recent`: roll back to Turn-1 anchor snapshot if available
+            if (
+              entry.anchorSnapshotKey &&
+              snapsObj &&
+              typeof snapsObj[entry.anchorSnapshotKey] === "string"
+            ) {
+              return {
+                ...entry,
+                snapshotKey: entry.anchorSnapshotKey,
+                sha256: entry.anchorSha256 ?? entry.sha256,
+                lastMsgIdx: baseIdx,
+                diffChainLen: 0,
+                diffMsgIdxs: [],
+                stamp: null,
+              };
+            }
+            return null;
+          }
+          // Case C: everything is in anchor or recent/tail -> shift indices >= splitIdx by + delta
+          return {
+            ...entry,
+            baseMsgIdx: baseIdx >= splitIdx ? baseIdx + delta : baseIdx,
+            lastMsgIdx: lastIdx >= splitIdx ? lastIdx + delta : lastIdx,
+            diffMsgIdxs: diffIdxs.map((idx) => (idx >= splitIdx ? idx + delta : idx)),
+          };
+        };
+
+        for (const [fk, fileEntry] of Object.entries(metaObj || {})) {
+          if (!fileEntry || typeof fileEntry !== "object") continue;
+          const nextFileEntry = {};
+          if (fileEntry.full) {
+            const nf = processOne(fileEntry.full, fk);
+            if (nf) nextFileEntry.full = nf;
+          }
+          if (fileEntry.slices && typeof fileEntry.slices === "object") {
+            const nextSlices = {};
+            for (const [sk, sv] of Object.entries(fileEntry.slices)) {
+              const ns = processOne(sv, fk);
+              if (ns) nextSlices[sk] = ns;
+            }
+            if (Object.keys(nextSlices).length > 0) nextFileEntry.slices = nextSlices;
+          }
+          if (nextFileEntry.full || nextFileEntry.slices) {
+            nextMeta[fk] = nextFileEntry;
           }
         }
-        keepFiles = keepFiles.filter((spec) => {
-          const parsed = parseFileSpec(String(spec).replace(/\\/g, "/"));
-          const normKey = parsed.filePath.replace(/\\/g, "/").toLowerCase();
-          return preservedFileKeys.has(normKey);
-        });
-        keptFileKeys = new Set(
-          keepFiles.map((f) => parseFileSpec(String(f).replace(/\\/g, "/")).filePath.replace(/\\/g, "/").toLowerCase())
-        );
-      }
+        return nextMeta;
+      };
+
+      const previewSnaps = await readSessionSnapshots(SESSIONS_DIR, id);
+      const previewMeta = compactAttachedMeta(session.attached_meta || {}, previewSnaps);
+      const previewSynced = syncLegacyFieldsFromMeta(previewMeta, session.attached_files);
+      const keepFiles = previewSynced.attached_files;
 
       let summaryText = "";
       let mode = "local";
@@ -982,7 +1442,7 @@ async function compactSession(sessionId, opts = {}) {
         },
       ];
       const finalSession = await withSessionFileLock(id, async () => {
-        const fresh = await loadSession(id);
+        const fresh = await loadSession(id, true);
         if (!fresh || fresh.createdAt !== session.createdAt || fresh.messages.length < session.messages.length) {
           throw new Error(`Session "${id}" was reset or deleted during compaction`);
         }
@@ -991,13 +1451,19 @@ async function compactSession(sessionId, opts = {}) {
             ? fresh.messages.slice(session.messages.length)
             : [];
         fresh.messages = [...anchor, ...compactedPair, ...recent, ...tail];
-        fresh.attached_files = keepFiles;
-        if (fresh.attached_stamps && typeof fresh.attached_stamps === "object") {
-          for (const stampKey of Object.keys(fresh.attached_stamps)) {
-            const normStampKey = String(stampKey).replace(/\\/g, "/").toLowerCase();
-            if (!keptFileKeys.has(normStampKey)) delete fresh.attached_stamps[stampKey];
-          }
+        const freshSnaps = await readSessionSnapshots(SESSIONS_DIR, id);
+        const nextMeta = compactAttachedMeta(fresh.attached_meta || {}, freshSnaps);
+        const activeSnapKeys = collectActiveSnapshotKeys(nextMeta);
+        if (activeSnapKeys.size === 0) {
+          await deleteSessionSnapshots(SESSIONS_DIR, id);
+        } else if (Object.keys(freshSnaps).length > 0) {
+          const keptSnapKeys = await writeSessionSnapshots(SESSIONS_DIR, id, freshSnaps, activeSnapKeys);
+          pruneEvictedSnapshotKeys(nextMeta, keptSnapKeys);
         }
+        fresh.attached_meta = nextMeta;
+        const synced = syncLegacyFieldsFromMeta(nextMeta, fresh.attached_files);
+        fresh.attached_files = synced.attached_files;
+        fresh.attached_stamps = synced.attached_stamps;
         fresh.updatedAt = new Date().toISOString();
         sessions.set(id, fresh);
         await persistSession(fresh);
@@ -1040,9 +1506,12 @@ async function clearSession(sessionId) {
       existing.messages = [];
       existing.attached_files = [];
       existing.attached_stamps = {};
+      existing.attached_meta = {};
       existing.cachedTokens = 0;
+      existing.lastPromptTokens = 0;
       existing.updatedAt = new Date().toISOString();
       sessions.set(existing.session_id, existing);
+      await deleteSessionSnapshots(SESSIONS_DIR, existing.session_id);
       await persistSession(existing);
       return existing;
     })
@@ -1064,6 +1533,7 @@ async function deleteSession(sessionId) {
       } catch (err) {
         if (err?.code !== "ENOENT") throw err;
       }
+      await deleteSessionSnapshots(SESSIONS_DIR, id);
       return { session_id: id, deleted: hadMem || hadDisk };
     })
   );
@@ -1251,6 +1721,18 @@ function getTools(config) {
       description:
         "Optional list of local file paths, 'path:start-end' 1-based line ranges, directories, or globs. Auto-skips node_modules, target, .git, lockfiles, and binaries.",
     },
+    pinned_files: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Optional cold/reference file paths placed BEFORE file_paths so immutable specs/knowledge stay in the shared Turn-1 prefix even when hot files change.",
+    },
+    attachment_mode: {
+      type: "string",
+      enum: ["auto", "diff", "full", "freeze"],
+      description:
+        "How to handle modified files already attached in a session: 'auto' (default: unified diff with smart full fallback), 'diff' (prefer unified diff), 'full' (always resend full file/slice), 'freeze' (skip disk re-checks for already-attached files).",
+    },
     temperature: {
       type: "number",
       description: "Sampling temperature (optional).",
@@ -1281,7 +1763,7 @@ function getTools(config) {
     session_id: {
       type: "string",
       description:
-        "Optional persistent session ID (1-80 chars: [a-zA-Z0-9._-]). Reuses fixed system prompt, message history, and attached_files deduplication across turns to maximize server-side prefix-cache hits.",
+        'Reviewer LANE id, not a stage id (1-80 chars: [a-zA-Z0-9._-]). Name it <repo>-<model> or <scope>-<model> (e.g. "oxigram-astra", "backend-fable") and reuse it for every follow-up stage, re-review, or new sub-topic on the same codebase — a new id cold-starts the prefix cache (0 history). Use a new id only for: a different model, a concurrent parallel job, a different repo, or after reset_session.',
     },
     reset_session: {
       type: "boolean",
@@ -1441,6 +1923,16 @@ function getTools(config) {
             items: { type: "string" },
             description: "Optional file paths or line ranges to attach (used when action is 'send').",
           },
+          pinned_files: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional cold/reference file paths placed before file_paths (used when action is 'send').",
+          },
+          attachment_mode: {
+            type: "string",
+            enum: ["auto", "diff", "full", "freeze"],
+            description: "Attachment refresh mode for action 'send' ('auto', 'diff', 'full', or 'freeze').",
+          },
           reasoning_effort: {
             type: "string",
             enum: ["low", "medium", "high", "xhigh", "max"],
@@ -1513,7 +2005,11 @@ function getTools(config) {
           apiKey: { type: "string" },
           clearApiKey: { type: "boolean" },
           promptCacheKey: { type: ["boolean", "null"] },
+          promptCacheRetention: { type: ["string", "null"] },
+          stickySessionHeader: { type: ["string", "null"] },
           keepWarm: { type: ["boolean", "null"] },
+          keepaliveMaxInputTokens: { type: ["integer", "null"] },
+          keepaliveIntervalMs: { type: ["integer", "null"] },
           streamUsage: { type: ["boolean", "null"] },
           noCache: { type: ["boolean", "null"] },
           disabled: { type: ["boolean", "null"] },
@@ -1869,12 +2365,44 @@ function fileStamp(st) {
   return st ? `${st.size}:${Math.trunc(st.mtimeMs)}` : null;
 }
 
-// attachedStamps: { "<lowercase abs posix path>": "size:mtimeMs" } recorded when files were attached in earlier session turns.
-// A previously attached file whose stamp changed on disk is re-sent (labelled "updated") instead of being skipped as a stale duplicate.
-async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [], attachedStamps = null) {
-  if (!Array.isArray(filePaths) || filePaths.length === 0) {
-    return { userContent: prompt, attached: [], skipped: [], newlyAttached: [], stamps: {}, refreshedFiles: [] };
+// attachedMeta: { "<lowercase abs posix path>": { full?: {...}, slices?: { "start-end": {...} } } }
+// Hybrid 2-stage dedup:
+//  1. 0-read fast path when stamp matches covering full/slice entry.
+//  2. Content-level sha256 check on normalized LF text, line-shift detection, and bounded unified diff with smart fallback.
+async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [], attachedStamps = null, opts = {}) {
+  const pinnedList = Array.isArray(opts.pinnedFiles) ? opts.pinnedFiles : [];
+  const mainList = Array.isArray(filePaths) ? filePaths : [];
+  if (pinnedList.length === 0 && mainList.length === 0) {
+    return {
+      userContent: prompt,
+      attached: [],
+      skipped: [],
+      newlyAttached: [],
+      stamps: {},
+      refreshedFiles: [],
+      metaUpdates: [],
+      snapshotUpdates: {},
+      removedSliceKeys: [],
+      binaryClearedFiles: [],
+    };
   }
+
+  const attachmentMode = ["auto", "diff", "full", "freeze"].includes(opts.attachmentMode)
+    ? opts.attachmentMode
+    : "auto";
+  const maxDiffChain = getMaxDiffChain();
+
+  let snapsPromise = null;
+  const getSnapshots = () => {
+    if (!snapsPromise) {
+      snapsPromise =
+        typeof opts.loadSnapshots === "function"
+          ? Promise.resolve().then(() => opts.loadSnapshots()).catch(() => ({}))
+          : Promise.resolve({});
+    }
+    return snapsPromise;
+  };
+
   let candidates = [];
   const skipped = [];
   const existingAttachedKeys = new Set();
@@ -1890,67 +2418,88 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
       existingRangesByFile.get(fk).push({ start: parsedAtt.start, end: parsedAtt.end });
     }
   }
+  const meta =
+    opts.attachedMeta && typeof opts.attachedMeta === "object" && Object.keys(opts.attachedMeta).length > 0
+      ? opts.attachedMeta
+      : synthesizeAttachedMeta(alreadyAttached, attachedStamps);
 
-  for (const rawSpec of filePaths) {
-    const specStr = String(rawSpec || "").trim();
-    if (!specStr) continue;
-    const { filePath, start, end } = parseFileSpec(specStr);
+  const expandInputList = async (list, pinned) => {
+    for (const rawSpec of list) {
+      const specStr = String(rawSpec || "").trim();
+      if (!specStr) continue;
+      const { filePath, start, end } = parseFileSpec(specStr);
 
-    if (start === null && hasGlobChars(filePath)) {
-      const { root, relPattern } = splitGlobRoot(filePath);
-      const absRoot = path.resolve(root);
+      if (start === null && hasGlobChars(filePath)) {
+        const { root, relPattern } = splitGlobRoot(filePath);
+        const absRoot = path.resolve(root);
+        let st;
+        try {
+          st = await fsp.stat(absRoot);
+        } catch {
+          skipped.push({ path: specStr, reason: "glob_root_not_found" });
+          continue;
+        }
+        if (!st.isDirectory()) {
+          skipped.push({ path: specStr, reason: "glob_root_not_dir" });
+          continue;
+        }
+        const matcher = (relPosix) =>
+          typeof path.matchesGlob === "function"
+            ? path.matchesGlob(relPosix, relPattern)
+            : fallbackGlobMatch(relPosix, relPattern);
+        const beforeLen = candidates.length;
+        await walkFilteredDir(absRoot, candidates, skipped, matcher, absRoot);
+        for (let i = beforeLen; i < candidates.length; i += 1) candidates[i].pinned = pinned;
+        continue;
+      }
+
+      const absPath = path.resolve(filePath);
       let st;
       try {
-        st = await fsp.stat(absRoot);
-      } catch {
-        skipped.push({ path: specStr, reason: "glob_root_not_found" });
+        st = await fsp.stat(absPath);
+      } catch (err) {
+        throw new Error(`File not found: "${filePath}" (${err?.code || err?.message})`);
+      }
+      if (st.isDirectory()) {
+        const baseLower = path.basename(absPath).toLowerCase();
+        if (HARD_IGNORED_ROOT_DIRS.has(baseLower)) {
+          skipped.push({ path: absPath, reason: `ignored_dir (${baseLower})` });
+          continue;
+        }
+        const beforeLen = candidates.length;
+        await walkFilteredDir(absPath, candidates, skipped);
+        for (let i = beforeLen; i < candidates.length; i += 1) candidates[i].pinned = pinned;
         continue;
       }
-      if (!st.isDirectory()) {
-        skipped.push({ path: specStr, reason: "glob_root_not_dir" });
-        continue;
-      }
-      const matcher = (relPosix) =>
-        typeof path.matchesGlob === "function"
-          ? path.matchesGlob(relPosix, relPattern)
-          : fallbackGlobMatch(relPosix, relPattern);
-      await walkFilteredDir(absRoot, candidates, skipped, matcher, absRoot);
-      continue;
-    }
 
-    const absPath = path.resolve(filePath);
-    let st;
-    try {
-      st = await fsp.stat(absPath);
-    } catch (err) {
-      throw new Error(`File not found: "${filePath}" (${err?.code || err?.message})`);
-    }
-    if (st.isDirectory()) {
-      const baseLower = path.basename(absPath).toLowerCase();
-      if (HARD_IGNORED_ROOT_DIRS.has(baseLower)) {
-        skipped.push({ path: absPath, reason: `ignored_dir (${baseLower})` });
+      const ign = checkIgnoredFilename(absPath, false);
+      const realPath = await fsp.realpath(absPath).catch(() => absPath);
+      if (ign === "sensitive_file" || isSensitiveAttachment(realPath)) {
+        skipped.push({ path: absPath, reason: "sensitive_file" });
         continue;
       }
-      await walkFilteredDir(absPath, candidates, skipped);
-      continue;
+      if (ign === "binary_extension") {
+        skipped.push({ path: absPath, reason: ign });
+        continue;
+      }
+      if (ign === "lockfile" && start === null) {
+        skipped.push({ path: absPath, reason: "lockfile (use :start-end to inspect a slice)" });
+        continue;
+      }
+      candidates.push({
+        filePath: absPath,
+        displayPath: filePath,
+        start,
+        end,
+        fromWalk: false,
+        stamp: fileStamp(st),
+        pinned,
+      });
     }
+  };
 
-    const ign = checkIgnoredFilename(absPath, false);
-    const realPath = await fsp.realpath(absPath).catch(() => absPath);
-    if (ign === "sensitive_file" || isSensitiveAttachment(realPath)) {
-      skipped.push({ path: absPath, reason: "sensitive_file" });
-      continue;
-    }
-    if (ign === "binary_extension") {
-      skipped.push({ path: absPath, reason: ign });
-      continue;
-    }
-    if (ign === "lockfile" && start === null) {
-      skipped.push({ path: absPath, reason: "lockfile (use :start-end to inspect a slice)" });
-      continue;
-    }
-    candidates.push({ filePath: absPath, displayPath: filePath, start, end, fromWalk: false, stamp: fileStamp(st) });
-  }
+  await expandInputList(pinnedList, true);
+  await expandInputList(mainList, false);
 
   const ignoredByGit = gitIgnoredAttachments(candidates.filter((file) => file.fromWalk).map((file) => file.filePath));
   candidates = candidates.filter((file) => {
@@ -1958,10 +2507,16 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
     skipped.push({ path: file.filePath, reason: "gitignored" });
     return false;
   });
+
   const seen = new Set();
   const fileEntries = [];
   const stamps = {};
   const refreshedFiles = new Set();
+  const metaUpdates = [];
+  const snapshotUpdates = {};
+  const removedSliceKeys = [];
+  const binaryClearedFiles = new Set();
+
   // Same-request overlap: a full file (or a wider range of it) passed alongside narrower slices makes the slices redundant.
   const requestFullFiles = new Set();
   const requestRangesByFile = new Map();
@@ -1974,6 +2529,13 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
       requestRangesByFile.get(k).push({ start: c.start, end: c.end });
     }
   }
+
+  const stampMatchesOrLegacy = (entry, curStamp) => {
+    if (!entry) return false;
+    if (entry.stamp && curStamp && entry.stamp === curStamp) return true;
+    if (entry.stamp === null && entry.sha256 === null) return true;
+    return false;
+  };
 
   for (const item of candidates) {
     const normAbs = path.resolve(item.filePath).replace(/\\/g, "/");
@@ -2005,22 +2567,42 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
         stamp = null;
       }
     }
-    const storedStamp = attachedStamps ? attachedStamps[fullFileKey] : undefined;
-    const changedOnDisk = Boolean(storedStamp && stamp && storedStamp !== stamp);
 
-    const coveredByExistingRange =
-      item.start !== null &&
-      item.end !== null &&
-      (existingRangesByFile.get(fullFileKey) || []).some((r) => r.start <= item.start && item.end <= r.end);
+    const fileMetaEntry = meta[fullFileKey] || null;
+    const prevFull = fileMetaEntry?.full || null;
+    const prevSlices = fileMetaEntry?.slices || null;
 
-    if (
-      !changedOnDisk &&
-      (existingAttachedKeys.has(canonicalKey) || existingAttachedKeys.has(fullFileKey) || coveredByExistingRange)
-    ) {
-      skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
-      continue;
+    // 1. 0-read fast path
+    if (item.start === null) {
+      if (prevFull) {
+        if (attachmentMode === "freeze") {
+          skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
+          continue;
+        }
+        if (stampMatchesOrLegacy(prevFull, stamp)) {
+          skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
+          continue;
+        }
+      }
+    } else {
+      const coveringSliceEntries = prevSlices
+        ? Object.values(prevSlices).filter((s) => s && s.start <= item.start && item.end <= s.end)
+        : [];
+      const isCoveredInMeta = Boolean(prevFull || coveringSliceEntries.length > 0);
+      if (attachmentMode === "freeze" && isCoveredInMeta) {
+        skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
+        continue;
+      }
+      if (
+        (prevFull && stampMatchesOrLegacy(prevFull, stamp)) ||
+        coveringSliceEntries.some((s) => stampMatchesOrLegacy(s, stamp))
+      ) {
+        skipped.push({ path: canonicalSpec, reason: "already_attached_in_session" });
+        continue;
+      }
     }
 
+    // 2. Read file once & check size/binary limits
     let buf;
     let postReadStamp = stamp;
     const MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024;
@@ -2049,65 +2631,429 @@ async function resolveAndBuildUserContent(prompt, filePaths, alreadyAttached = [
       }
       throw err;
     }
+
     if (isBinaryBuffer(buf)) {
       skipped.push({ path: item.filePath, reason: "binary_content" });
+      if (fileMetaEntry) binaryClearedFiles.add(fullFileKey);
       continue;
     }
-    const content = buf.toString("utf8");
-    const labelPath = item.displayPath || item.filePath;
-    const updatedTag = changedOnDisk ? ", UPDATED since earlier turn" : "";
-    let block;
-    let sliceBytes;
-    let lineCount;
-    let rangeStr = null;
 
-    if (item.start !== null && item.end !== null) {
-      const lines = content.split(/\r?\n/);
-      if (item.start > lines.length) {
-        skipped.push({ path: canonicalSpec, reason: "range_out_of_bounds" });
+    const rawContent = buf.toString("utf8");
+    const normContent = normalizeLf(rawContent);
+    const labelPath = item.displayPath || item.filePath;
+    const storedLegacyStamp = attachedStamps ? attachedStamps[fullFileKey] : undefined;
+    const legacyChanged = Boolean(storedLegacyStamp && postReadStamp && storedLegacyStamp !== postReadStamp);
+
+    // 2A. Full file path
+    if (item.start === null) {
+      const curSha = sha256Text(normContent);
+      const curNormBytes = Buffer.byteLength(normContent, "utf8");
+      const newLinesCount = normContent === "" ? 0 : normContent.split("\n").length;
+
+      if (prevFull && prevFull.sha256 && prevFull.sha256 === curSha) {
+        skipped.push({ path: canonicalSpec, reason: "already_attached_content_unchanged" });
+        if (postReadStamp) {
+          metaUpdates.push({ kind: "touch_full", fullFileKey, stamp: postReadStamp });
+          stamps[fullFileKey] = postReadStamp;
+        }
         continue;
       }
-      const clampedEnd = Math.min(item.end, lines.length);
-      const slice = lines
-        .slice(item.start - 1, clampedEnd)
-        .map((line, i) => `${item.start + i}: ${line}`)
-        .join("\n");
-      block = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}${updatedTag}) ===\n${slice}\n=== END FILE ===`;
-      sliceBytes = Buffer.byteLength(slice, "utf8");
-      lineCount = Math.max(0, clampedEnd - item.start + 1);
-      rangeStr = `${item.start}-${clampedEnd}`;
-    } else {
-      block = `=== FILE: ${labelPath}${changedOnDisk ? " (UPDATED since earlier turn)" : ""} ===\n${content}\n=== END FILE ===`;
-      sliceBytes = buf.length;
-      lineCount = content === "" ? 0 : content.split(/\r?\n/).length;
+
+      const isUpdate = Boolean(prevFull || (legacyChanged && (existingAttachedKeys.has(fullFileKey) || (existingRangesByFile.get(fullFileKey)?.length || 0) > 0)));
+      const fullBlock = `=== FILE: ${labelPath}${isUpdate ? " (UPDATED since earlier turn)" : ""} ===\n${rawContent}\n=== END FILE ===`;
+      const fullBlockBytes = Buffer.byteLength(fullBlock, "utf8");
+
+      let block = fullBlock;
+      let attachModeUsed = "full";
+      let savedBytes = 0;
+      let diffHunks = 0;
+      let nextDiffChainLen = 0;
+      let isBaseReset = true;
+
+      if (prevFull && prevFull.snapshotKey && attachmentMode !== "full") {
+        const snaps = await getSnapshots();
+        const oldText = snaps?.[prevFull.snapshotKey];
+        if (typeof oldText === "string") {
+          const oldLinesCount = oldText === "" ? 0 : oldText.split("\n").length;
+          const diffResult = computeUnifiedDiff(oldText, normContent, { contextLines: 3, lineOffset: 1 });
+          if (diffResult.identical) {
+            skipped.push({ path: canonicalSpec, reason: "already_attached_content_unchanged" });
+            if (postReadStamp) {
+              metaUpdates.push({ kind: "touch_full", fullFileKey, stamp: postReadStamp });
+              stamps[fullFileKey] = postReadStamp;
+            }
+            continue;
+          }
+          if (!diffResult.fallback) {
+            const diffBlock = formatDiffBlock({ labelPath, range: null, totalLines: newLinesCount, diffResult });
+            const diffBlockBytes = Buffer.byteLength(diffBlock, "utf8");
+            const fb =
+              attachmentMode === "diff"
+                ? {
+                    fallback:
+                      oldLinesCount === 0 ||
+                      newLinesCount === 0 ||
+                      (prevFull.diffChainLen || 0) >= maxDiffChain ||
+                      diffBlockBytes >= fullBlockBytes,
+                  }
+                : shouldFallbackToFull({
+                    hasBaseline: true,
+                    diffResult,
+                    diffBlockBytes,
+                    fullBlockBytes,
+                    currentBytes: curNormBytes,
+                    oldLines: oldLinesCount,
+                    newLines: newLinesCount,
+                    diffChainLen: prevFull.diffChainLen || 0,
+                    maxDiffChain,
+                  });
+            if (!fb.fallback) {
+              block = diffBlock;
+              attachModeUsed = "diff";
+              savedBytes = Math.max(0, fullBlockBytes - diffBlockBytes);
+              diffHunks = diffResult.hunkCount;
+              nextDiffChainLen = (prevFull.diffChainLen || 0) + 1;
+              isBaseReset = false;
+            }
+          }
+        }
+      }
+
+      const snapshotKey = curNormBytes <= MAX_SNAPSHOT_FILE_BYTES ? curSha : null;
+      if (snapshotKey) snapshotUpdates[snapshotKey] = normContent;
+      if (postReadStamp) stamps[fullFileKey] = postReadStamp;
+      if (isUpdate) refreshedFiles.add(fullFileKey);
+
+      metaUpdates.push({
+        kind: "full",
+        fullFileKey,
+        canonicalSpec,
+        stamp: postReadStamp,
+        sha256: curSha,
+        totalLines: newLinesCount,
+        bytes: curNormBytes,
+        diffChainLen: nextDiffChainLen,
+        isBaseReset,
+        snapshotKey,
+      });
+
+      fileEntries.push({
+        pinned: Boolean(item.pinned),
+        sortPath: fullFileKey,
+        sortStart: -1,
+        sortEnd: -1,
+        block,
+        canonicalSpec,
+        attachedItem: {
+          path: labelPath,
+          range: null,
+          bytes: attachModeUsed === "diff" ? Buffer.byteLength(block, "utf8") : buf.length,
+          lines: newLinesCount,
+          estTokens: estimateTokens(block),
+          mode: attachModeUsed,
+          ...(diffHunks > 0 ? { diffHunks } : {}),
+          ...(savedBytes > 0 ? { savedBytes } : {}),
+          ...(isUpdate ? { updated: true } : {}),
+        },
+      });
+      continue;
     }
-    if (postReadStamp) stamps[fullFileKey] = postReadStamp;
-    if (changedOnDisk) refreshedFiles.add(fullFileKey);
+
+    // 2B. Slice path (item.start !== null && item.end !== null)
+    const lines = normContent.split("\n");
+    if (item.start > lines.length) {
+      skipped.push({ path: canonicalSpec, reason: "range_out_of_bounds" });
+      continue;
+    }
+    const clampedEnd = Math.min(item.end, lines.length);
+    const sliceKey = `${item.start}-${clampedEnd}`;
+    const sliceRawLines = lines.slice(item.start - 1, clampedEnd);
+    const sliceNormText = sliceRawLines.join("\n");
+    const curSha = sha256Text(sliceNormText);
+    const curNormBytes = Buffer.byteLength(sliceNormText, "utf8");
+
+    const prevExact = prevSlices?.[sliceKey] || null;
+    if (prevExact && prevExact.sha256 && prevExact.sha256 === curSha) {
+      skipped.push({ path: canonicalSpec, reason: "already_attached_slice_unchanged" });
+      metaUpdates.push({
+        kind: "touch_slice",
+        fullFileKey,
+        sliceKey,
+        stamp: postReadStamp,
+        totalLines: lines.length,
+      });
+      continue;
+    }
+
+    // Check covering wider slices (narrowest span first) and full file snapshot
+    const coveringCandidates = [];
+    if (prevSlices) {
+      const covering = Object.values(prevSlices)
+        .filter((s) => s && s.start <= item.start && clampedEnd <= s.end && `${s.start}-${s.end}` !== sliceKey)
+        .sort((a, b) => (a.end - a.start) - (b.end - b.start));
+      for (const s of covering) coveringCandidates.push({ entry: s, baseStart: s.start, isFull: false });
+    }
+    if (prevFull) {
+      coveringCandidates.push({ entry: prevFull, baseStart: 1, isFull: true });
+    }
+
+    let matchedUnchangedCovering = false;
+    let coveringBaseline = null;
+    for (const cov of coveringCandidates) {
+      if (!cov.entry.snapshotKey) continue;
+      const snaps = await getSnapshots();
+      const snapText = snaps?.[cov.entry.snapshotKey];
+      if (typeof snapText !== "string") continue;
+      const snapLines = snapText.split("\n");
+      const relStart = item.start - cov.baseStart;
+      const relEnd = clampedEnd - cov.baseStart + 1;
+      if (relStart < 0 || relEnd > snapLines.length) continue;
+      const baseSliceText = snapLines.slice(relStart, relEnd).join("\n");
+      const baseSliceSha = sha256Text(baseSliceText);
+      if (baseSliceSha === curSha) {
+        matchedUnchangedCovering = true;
+        skipped.push({ path: canonicalSpec, reason: "already_attached_slice_unchanged" });
+        const snapshotKey = curNormBytes <= MAX_SNAPSHOT_FILE_BYTES ? curSha : null;
+        if (snapshotKey) snapshotUpdates[snapshotKey] = sliceNormText;
+        metaUpdates.push({
+          kind: "verify_slice",
+          fullFileKey,
+          sliceKey,
+          start: item.start,
+          end: clampedEnd,
+          canonicalSpec: `${normAbs}:${item.start}-${clampedEnd}`,
+          stamp: postReadStamp,
+          sha256: curSha,
+          totalLines: lines.length,
+          bytes: curNormBytes,
+          baseMsgIdx: cov.entry.baseMsgIdx,
+          lastMsgIdx: cov.entry.lastMsgIdx,
+          diffChainLen: cov.entry.diffChainLen || 0,
+          diffMsgIdxs: Array.isArray(cov.entry.diffMsgIdxs) ? [...cov.entry.diffMsgIdxs] : [],
+          snapshotKey,
+          anchorSnapshotKey: cov.entry.baseMsgIdx === 0 ? snapshotKey : null,
+          anchorSha256: cov.entry.baseMsgIdx === 0 ? curSha : null,
+        });
+        break;
+      }
+      if (!coveringBaseline) {
+        coveringBaseline = { text: baseSliceText, sha256: baseSliceSha, entry: cov.entry };
+      }
+    }
+    if (matchedUnchangedCovering) continue;
+
+    // Pure line-shift detection across active slices of the same file
+    let shiftedMatch = null;
+    if (prevSlices) {
+      const targetSpan = clampedEnd - item.start;
+      for (const [oldKey, s] of Object.entries(prevSlices)) {
+        if (!s || !s.sha256) continue;
+        if (s.sha256 === curSha && s.end - s.start === targetSpan && s.start !== item.start) {
+          shiftedMatch = { oldKey, entry: s, delta: item.start - s.start };
+          break;
+        }
+      }
+    }
+
+    const numberedSlice = sliceRawLines.map((line, i) => `${item.start + i}: ${line}`).join("\n");
+    if (shiftedMatch) {
+      const { oldKey, entry: prevShiftEntry, delta } = shiftedMatch;
+      const deltaStr = delta > 0 ? `+${delta}` : String(delta);
+      const fullSliceBlockBytes = Buffer.byteLength(
+        `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}, UPDATED since earlier turn) ===\n${numberedSlice}\n=== END FILE ===`,
+        "utf8"
+      );
+      const block = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}, SHIFTED ${deltaStr} lines from earlier ${prevShiftEntry.start}-${prevShiftEntry.end}; content unchanged) ===\n=== END FILE ===`;
+      const blockBytes = Buffer.byteLength(block, "utf8");
+      const savedBytes = Math.max(0, fullSliceBlockBytes - blockBytes);
+
+      metaUpdates.push({
+        kind: "shift_slice",
+        fullFileKey,
+        oldSliceKey: oldKey,
+        sliceKey,
+        start: item.start,
+        end: clampedEnd,
+        oldCanonicalSpec: `${normAbs}:${prevShiftEntry.start}-${prevShiftEntry.end}`,
+        canonicalSpec: `${normAbs}:${item.start}-${clampedEnd}`,
+        stamp: postReadStamp,
+        totalLines: lines.length,
+        bytes: curNormBytes,
+      });
+      removedSliceKeys.push({ fullFileKey, sliceKey: oldKey });
+      refreshedFiles.add(fullFileKey);
+
+      fileEntries.push({
+        pinned: Boolean(item.pinned),
+        sortPath: fullFileKey,
+        sortStart: item.start,
+        sortEnd: clampedEnd,
+        block,
+        canonicalSpec: `${normAbs}:${item.start}-${clampedEnd}`,
+        attachedItem: {
+          path: labelPath,
+          range: sliceKey,
+          bytes: blockBytes,
+          lines: sliceRawLines.length,
+          estTokens: estimateTokens(block),
+          mode: "shift",
+          shiftedBy: delta,
+          savedBytes,
+          updated: true,
+        },
+      });
+      continue;
+    }
+
+    // Resolve baseline for slice diff
+    let baselineText = null;
+    let baselineEntry = null;
+    let baselineAnchorKey = null;
+    let baselineAnchorSha = null;
+    if (prevExact && prevExact.snapshotKey) {
+      const snaps = await getSnapshots();
+      if (typeof snaps?.[prevExact.snapshotKey] === "string") {
+        baselineText = snaps[prevExact.snapshotKey];
+        baselineEntry = prevExact;
+        baselineAnchorKey = prevExact.anchorSnapshotKey || null;
+        baselineAnchorSha = prevExact.anchorSha256 || null;
+      }
+    } else if (coveringBaseline) {
+      baselineText = coveringBaseline.text;
+      baselineEntry = coveringBaseline.entry;
+      if (coveringBaseline.entry.baseMsgIdx === 0 && Buffer.byteLength(baselineText, "utf8") <= MAX_SNAPSHOT_FILE_BYTES) {
+        baselineAnchorKey = coveringBaseline.sha256;
+        baselineAnchorSha = coveringBaseline.sha256;
+        snapshotUpdates[baselineAnchorKey] = baselineText;
+      }
+    }
+
+    const coveredByExistingRange = (existingRangesByFile.get(fullFileKey) || []).some(
+      (r) => r.start <= item.start && clampedEnd <= r.end
+    );
+    const isUpdate = Boolean(
+      prevExact ||
+        baselineEntry ||
+        (legacyChanged && (existingAttachedKeys.has(canonicalKey) || existingAttachedKeys.has(fullFileKey) || coveredByExistingRange))
+    );
+    const updatedTag = isUpdate ? ", UPDATED since earlier turn" : "";
+    const fullBlock = `=== FILE: ${labelPath} (lines ${item.start}-${clampedEnd} of ${lines.length}${updatedTag}) ===\n${numberedSlice}\n=== END FILE ===`;
+    const fullBlockBytes = Buffer.byteLength(fullBlock, "utf8");
+
+    let block = fullBlock;
+    let attachModeUsed = "full";
+    let savedBytes = 0;
+    let diffHunks = 0;
+    let nextDiffChainLen = 0;
+    let isBaseReset = true;
+
+    if (typeof baselineText === "string" && attachmentMode !== "full") {
+      const oldLinesCount = baselineText === "" ? 0 : baselineText.split("\n").length;
+      const diffResult = computeUnifiedDiff(baselineText, sliceNormText, {
+        contextLines: 3,
+        lineOffset: item.start,
+      });
+      if (!diffResult.fallback && !diffResult.identical) {
+        const diffBlock = formatDiffBlock({
+          labelPath,
+          range: { start: item.start, end: clampedEnd },
+          totalLines: lines.length,
+          diffResult,
+        });
+        const diffBlockBytes = Buffer.byteLength(diffBlock, "utf8");
+        const prevChain = baselineEntry?.diffChainLen || 0;
+        const fb =
+          attachmentMode === "diff"
+            ? {
+                fallback:
+                  oldLinesCount === 0 ||
+                  sliceRawLines.length === 0 ||
+                  prevChain >= maxDiffChain ||
+                  diffBlockBytes >= fullBlockBytes,
+              }
+            : shouldFallbackToFull({
+                hasBaseline: true,
+                diffResult,
+                diffBlockBytes,
+                fullBlockBytes,
+                currentBytes: curNormBytes,
+                oldLines: oldLinesCount,
+                newLines: sliceRawLines.length,
+                diffChainLen: prevChain,
+                maxDiffChain,
+              });
+        if (!fb.fallback) {
+          block = diffBlock;
+          attachModeUsed = "diff";
+          savedBytes = Math.max(0, fullBlockBytes - diffBlockBytes);
+          diffHunks = diffResult.hunkCount;
+          nextDiffChainLen = prevChain + 1;
+          isBaseReset = false;
+        }
+      }
+    }
+
+    const snapshotKey = curNormBytes <= MAX_SNAPSHOT_FILE_BYTES ? curSha : null;
+    if (snapshotKey) snapshotUpdates[snapshotKey] = sliceNormText;
+    if (!prevFull && postReadStamp) stamps[fullFileKey] = postReadStamp;
+    if (isUpdate) refreshedFiles.add(fullFileKey);
+
+    metaUpdates.push({
+      kind: "slice",
+      fullFileKey,
+      sliceKey,
+      start: item.start,
+      end: clampedEnd,
+      canonicalSpec: `${normAbs}:${item.start}-${clampedEnd}`,
+      stamp: postReadStamp,
+      sha256: curSha,
+      totalLines: lines.length,
+      bytes: curNormBytes,
+      diffChainLen: nextDiffChainLen,
+      isBaseReset,
+      baseMsgIdx: !isBaseReset ? (baselineEntry?.baseMsgIdx ?? null) : null,
+      prevDiffMsgIdxs: !isBaseReset && Array.isArray(baselineEntry?.diffMsgIdxs) ? [...baselineEntry.diffMsgIdxs] : [],
+      anchorSnapshotKey: !isBaseReset ? baselineAnchorKey : null,
+      anchorSha256: !isBaseReset ? baselineAnchorSha : null,
+      snapshotKey,
+    });
+
     fileEntries.push({
+      pinned: Boolean(item.pinned),
       sortPath: fullFileKey,
-      sortStart: item.start ?? -1,
-      sortEnd: item.end ?? -1,
+      sortStart: item.start,
+      sortEnd: clampedEnd,
       block,
-      canonicalSpec,
+      canonicalSpec: `${normAbs}:${item.start}-${clampedEnd}`,
       attachedItem: {
         path: labelPath,
-        range: rangeStr,
-        bytes: sliceBytes,
-        lines: lineCount,
+        range: sliceKey,
+        bytes: attachModeUsed === "diff" ? Buffer.byteLength(block, "utf8") : Buffer.byteLength(numberedSlice, "utf8"),
+        lines: Math.max(0, clampedEnd - item.start + 1),
         estTokens: estimateTokens(block),
-        ...(changedOnDisk ? { updated: true } : {}),
+        mode: attachModeUsed,
+        ...(diffHunks > 0 ? { diffHunks } : {}),
+        ...(savedBytes > 0 ? { savedBytes } : {}),
+        ...(isUpdate ? { updated: true } : {}),
       },
     });
   }
 
-  const extra = { stamps, refreshedFiles: [...refreshedFiles] };
+  const extra = {
+    stamps,
+    refreshedFiles: [...refreshedFiles],
+    metaUpdates,
+    snapshotUpdates,
+    removedSliceKeys,
+    binaryClearedFiles: [...binaryClearedFiles],
+  };
   if (fileEntries.length === 0) {
     return { userContent: prompt, attached: [], skipped, newlyAttached: [], ...extra };
   }
 
-  // Canonical file-first layout: sort file blocks deterministically by normalized path/range and place prompt LAST
-  // so parallel shards / sibling sessions on the same files share the Turn-1 prefix.
+  // Canonical file-first layout: pinned_files (cold specs) first, then file_paths sorted deterministically, prompt LAST.
   fileEntries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     if (a.sortPath !== b.sortPath) return a.sortPath < b.sortPath ? -1 : 1;
     if (a.sortStart !== b.sortStart) return a.sortStart - b.sortStart;
     return a.sortEnd - b.sortEnd;
@@ -3068,6 +4014,14 @@ function buildRequestPlan(entry, modelKey, messages, args, config, fileMeta = nu
     const cacheKey = derivePromptCacheKey(args, messages, fileMeta?.cacheAnchor);
     if (cacheKey) body.prompt_cache_key = cacheKey;
   }
+  const retention = typeof entry.promptCacheRetention === "string" ? entry.promptCacheRetention.trim() : "";
+  if (
+    retention &&
+    !entry.maxRequestBytes &&
+    !promptCacheRetentionRejected.has(cacheCapabilityKey(entry, modelKey))
+  ) {
+    body.prompt_cache_retention = retention;
+  }
 
   const serialized = JSON.stringify(body);
   const requestBytes = Buffer.byteLength(serialized, "utf8");
@@ -3212,13 +4166,26 @@ async function prepareCall(args) {
     args.prompt,
     args.file_paths,
     priorAttached,
-    existing ? existing.attached_stamps || {} : null
+    existing ? existing.attached_stamps || {} : null,
+    {
+      attachedMeta: existing ? existing.attached_meta || null : null,
+      loadSnapshots: existing && sessionId ? () => readSessionSnapshots(SESSIONS_DIR, sessionId) : null,
+      pinnedFiles: args.pinned_files,
+      attachmentMode: args.attachment_mode,
+    }
   );
   if (hasSessionId && fileMeta.refreshedFiles?.length) {
     sessionWarnings.push(
       `Re-attached ${fileMeta.refreshedFiles.length} file(s) changed on disk since they were first sent in session "${sessionId}".`
     );
   }
+
+  // Stabilize reasoning_effort across turns of an existing session when caller omits reasoning_effort
+  const hasExplicitEffort = typeof args.reasoning_effort === "string" && args.reasoning_effort.trim().length > 0;
+  const effectiveArgs =
+    !hasExplicitEffort && existing?.lastReasoningEffort
+      ? { ...args, reasoning_effort: existing.lastReasoningEffort }
+      : args;
 
   const messages = [];
   if (effectiveSystem) {
@@ -3232,13 +4199,14 @@ async function prepareCall(args) {
     ? (existing.cacheAnchor === undefined ? derivePromptCacheKey({}, messages) : existing.cacheAnchor)
     : fileAnchorKey(effectiveSystem, fileMeta.fileAnchor);
 
-  const plan = buildRequestPlan(entry, modelKey, messages, args, config, fileMeta);
+  const plan = buildRequestPlan(entry, modelKey, messages, effectiveArgs, config, fileMeta);
   if (hasSensitiveHistory) plan.errors.push(sensitiveHistoryMessage);
   if (sessionWarnings.length > 0) {
     plan.warnings.push(...sessionWarnings);
   }
 
   if (hasSessionId) {
+    const siblings = !existing && !resetSession ? findSiblingSessions(sessionId, modelKey, fileMeta) : [];
     sessionMeta = {
       session_id: sessionId,
       existed: Boolean(existing),
@@ -3248,13 +4216,22 @@ async function prepareCall(args) {
       newlyAttached: fileMeta.newlyAttached || [],
       stamps: fileMeta.stamps || {},
       refreshedFiles: fileMeta.refreshedFiles || [],
+      metaUpdates: fileMeta.metaUpdates || [],
+      snapshotUpdates: fileMeta.snapshotUpdates || {},
+      removedSliceKeys: fileMeta.removedSliceKeys || [],
+      binaryClearedFiles: fileMeta.binaryClearedFiles || [],
       historyCount: priorMessages.length,
       previouslyAttached: priorAttached.length,
       baseRevision: sessionRevision(priorSession),
       previousModel: existing?.model ?? null,
+      previousUpdatedAt: existing?.updatedAt ?? null,
+      previousReasoningEffort: existing?.lastReasoningEffort ?? null,
+      previousPromptTokens: existing?.lastPromptTokens || 0,
       requestedModel: explicitModel || (models[existing?.requestedModel] ? existing.requestedModel : modelKey),
       credentialId: existing?.credentialId ?? null,
       cacheAnchor: fileMeta.cacheAnchor,
+      siblings,
+      sessionWarnings: [...sessionWarnings],
     };
   }
 
@@ -3267,6 +4244,7 @@ async function prepareCall(args) {
     fileMeta,
     plan,
     sessionMeta,
+    effectiveArgs,
     keepWarm: typeof args.keep_warm === "boolean" ? args.keep_warm : null,
   };
 }
@@ -3352,10 +4330,14 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     keepaliveTimers.delete(sessionId);
     return;
   }
+  const kaIntervalMs =
+    Number.isFinite(entry.keepaliveIntervalMs) && entry.keepaliveIntervalMs > 0
+      ? Math.trunc(entry.keepaliveIntervalMs)
+      : KEEPALIVE_INTERVAL_MS;
   const cooldownUntil = keepaliveCooldownUntil.get(pk) || 0;
   if (cooldownUntil > Date.now()) {
     const waitMs = cooldownUntil - Date.now();
-    if (waitMs <= KEEPALIVE_INTERVAL_MS) {
+    if (waitMs <= kaIntervalMs) {
       scheduleKeepaliveStep(sessionId, modelKey, expectedUpdatedAt, remainingPings, token, waitMs);
     } else {
       keepaliveTimers.delete(sessionId);
@@ -3378,10 +4360,16 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
     else body.reasoning_effort = kaEffort;
   }
   const kaWantPromptCacheKey = entry.promptCacheKey === true || (kaIsResponses && entry.promptCacheKey !== false);
-  if (kaWantPromptCacheKey && !promptCacheKeyRejected.has(pk)) {
-    const cacheKey = derivePromptCacheKey({ session_id: sessionId }, kaMessages, fresh.cacheAnchor);
-    if (cacheKey) body.prompt_cache_key = cacheKey;
+  const kaCacheKey = derivePromptCacheKey({ session_id: sessionId }, kaMessages, fresh.cacheAnchor);
+  if (kaWantPromptCacheKey && !promptCacheKeyRejected.has(pk) && kaCacheKey) {
+    body.prompt_cache_key = kaCacheKey;
   }
+  const kaRetention = typeof entry.promptCacheRetention === "string" ? entry.promptCacheRetention.trim() : "";
+  if (kaRetention && !promptCacheRetentionRejected.has(pk)) {
+    body.prompt_cache_retention = kaRetention;
+  }
+  const stickyHeaderName =
+    typeof entry.stickySessionHeader === "string" ? entry.stickySessionHeader.trim() : "";
   const baseUrl = entry.baseUrl.replace(/\/+$/, "");
   const kaEndpoint = `${baseUrl}/${kaIsResponses ? "responses" : "chat/completions"}`;
   const startedAt = Date.now();
@@ -3393,6 +4381,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
         "Content-Type": "application/json",
         Authorization: `Bearer ${entry.apiKey}`,
         ...(entry.headers && typeof entry.headers === "object" ? entry.headers : {}),
+        ...(stickyHeaderName && kaCacheKey ? { [stickyHeaderName]: kaCacheKey } : {}),
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(KEEPALIVE_TIMEOUT_MS),
@@ -3404,6 +4393,11 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
         if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
         return;
       }
+      if ((res.status === 400 || res.status === 422) && body.prompt_cache_retention && /prompt_cache_retention/i.test(rawText)) {
+        promptCacheRetentionRejected.add(pk);
+        if (keepaliveTimers.get(sessionId)?.token === token) keepaliveTimers.delete(sessionId);
+        return;
+      }
       if (res.status === 429) {
         if (QUOTA_EXHAUSTED_RX.test(rawText)) {
           keepaliveDead.add(pk);
@@ -3411,7 +4405,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
           return;
         }
         const retryAfterMs = Math.min(300_000, parseRetryAfterMs(res.headers.get("retry-after")));
-        const cooldownMs = Math.max(retryAfterMs, Math.min(60_000, KEEPALIVE_INTERVAL_MS * 2));
+        const cooldownMs = Math.max(retryAfterMs, Math.min(60_000, kaIntervalMs * 2));
         keepaliveCooldownUntil.set(pk, Date.now() + cooldownMs);
         if (keepaliveTimers.get(sessionId)?.token === token) {
           if (remainingPings > 1 && !sessionLocks.has(sessionId)) {
@@ -3490,7 +4484,7 @@ async function runKeepalivePing(sessionId, modelKey, expectedUpdatedAt, remainin
 
   if (keepaliveTimers.get(sessionId)?.token !== token) return;
   if (!uncachedPing && remainingPings > 1 && !sessionLocks.has(sessionId) && !keepaliveDead.has(pk)) {
-    scheduleKeepaliveStep(sessionId, resolvedModelKey, expectedUpdatedAt, remainingPings - 1, token);
+    scheduleKeepaliveStep(sessionId, resolvedModelKey, expectedUpdatedAt, remainingPings - 1, token, kaIntervalMs);
   } else {
     keepaliveTimers.delete(sessionId);
   }
@@ -3522,15 +4516,25 @@ function armSessionKeepalive(session, prepared, callRes) {
 
   const estPromptTokens = estimateTokens(buildSessionMessages(session).map((m) => m.content).join("\n"));
   if (estPromptTokens < KEEPALIVE_MIN_PROMPT_TOKENS) return;
-  const budgetedPings = Math.min(KEEPALIVE_MAX_PINGS, Math.floor(KEEPALIVE_MAX_INPUT_TOKENS / estPromptTokens));
+  const maxKeepalivePromptTokens =
+    Number.isFinite(entry.keepaliveMaxInputTokens) && entry.keepaliveMaxInputTokens > 0
+      ? Math.trunc(entry.keepaliveMaxInputTokens)
+      : KEEPALIVE_MAX_INPUT_TOKENS;
+  if (maxKeepalivePromptTokens <= 0 || estPromptTokens > maxKeepalivePromptTokens) return;
+  const budgetedPings = KEEPALIVE_MAX_PINGS;
   if (budgetedPings < 1) return;
+
+  const intervalMs =
+    Number.isFinite(entry.keepaliveIntervalMs) && entry.keepaliveIntervalMs > 0
+      ? Math.trunc(entry.keepaliveIntervalMs)
+      : KEEPALIVE_INTERVAL_MS;
 
   // Measure first keepalive delay from prefill start (subtract turn duration) so slow turns don't miss ~5m TTL;
   // if the turn itself already exceeded 1.5x the keepalive interval, skip arming instead of burning uncached tokens.
   const elapsedMs = Number.isFinite(callRes?._elapsedMs) ? Math.max(0, Math.trunc(callRes._elapsedMs)) : 0;
-  if (elapsedMs >= Math.round(KEEPALIVE_INTERVAL_MS * 1.5)) return;
-  const minFirstDelayMs = Math.min(5_000, Math.max(50, Math.floor(KEEPALIVE_INTERVAL_MS * 0.4)));
-  const adjustedFirstDelayMs = Math.max(minFirstDelayMs, KEEPALIVE_INTERVAL_MS - elapsedMs);
+  if (elapsedMs >= Math.round(intervalMs * 1.5)) return;
+  const minFirstDelayMs = Math.min(5_000, Math.max(50, Math.floor(intervalMs * 0.4)));
+  const adjustedFirstDelayMs = Math.max(minFirstDelayMs, intervalMs - elapsedMs);
 
   const cooldownUntil = keepaliveCooldownUntil.get(pk) || 0;
   const delayMs = cooldownUntil > Date.now() ? Math.max(adjustedFirstDelayMs, cooldownUntil - Date.now()) : adjustedFirstDelayMs;
@@ -3543,6 +4547,7 @@ async function commitSessionTurn(prepared, callRes) {
   const now = new Date().toISOString();
   const {
     session_id, reset, effectiveSystem, userContent, newlyAttached, stamps, refreshedFiles,
+    metaUpdates = [], snapshotUpdates = {}, binaryClearedFiles = [],
     baseRevision, requestedModel, cacheAnchor,
   } = prepared.sessionMeta;
   const cleanAssistant = stripReasoningBlocks(callRes?._assistantContent ?? "");
@@ -3575,13 +4580,16 @@ async function commitSessionTurn(prepared, callRes) {
       messages: [],
       attached_files: [],
       attached_stamps: {},
+      attached_meta: {},
       cachedTokens: 0,
+      lastPromptTokens: 0,
       createdAt: now,
       updatedAt: now,
     };
     const committedReset = await withSessionFileLock(session_id, async () => {
       const latest = await loadSession(session_id, true);
       if (sessionRevision(latest) !== baseRevision) return null;
+      await deleteSessionSnapshots(SESSIONS_DIR, session_id);
       await persistSession(resetCandidate);
       sessions.set(session_id, resetCandidate);
       return resetCandidate;
@@ -3599,6 +4607,7 @@ async function commitSessionTurn(prepared, callRes) {
           messages: base.messages.slice(),
           attached_files: base.attached_files.slice(),
           attached_stamps: { ...(base.attached_stamps || {}) },
+          attached_meta: cloneAttachedMeta(base.attached_meta),
         }
       : {
           session_id,
@@ -3608,7 +4617,9 @@ async function commitSessionTurn(prepared, callRes) {
           messages: [],
           attached_files: [],
           attached_stamps: {},
+          attached_meta: {},
           cachedTokens: 0,
+          lastPromptTokens: 0,
           createdAt: now,
           updatedAt: now,
         };
@@ -3618,25 +4629,164 @@ async function commitSessionTurn(prepared, callRes) {
     candidate.credentialId = fallbackIsNoCache ? (base?.credentialId ?? null) : (callRes?._credentialId ?? null);
     candidate.cacheAnchor = cacheAnchor;
     candidate.lastReasoningEffort = lastReasoningEffort ?? candidate.lastReasoningEffort ?? null;
+    const userMsgIdx = candidate.messages.length;
     candidate.messages.push({ role: "user", content: userContent });
     candidate.messages.push({ role: "assistant", content: cleanAssistant });
-    // Files re-sent because they changed on disk: drop their stale specs so old ranges are not treated as current.
-    const refreshed = new Set(refreshedFiles || []);
-    if (refreshed.size > 0) {
-      candidate.attached_files = candidate.attached_files.filter(
-        (s) => !refreshed.has(parseFileSpec(String(s).replace(/\\/g, "/")).filePath.toLowerCase())
-      );
+
+    // Remove files that turned binary on disk from attached_meta
+    for (const binFk of binaryClearedFiles) {
+      delete candidate.attached_meta[binFk];
     }
-    candidate.attached_stamps = { ...(candidate.attached_stamps || {}), ...(stamps || {}) };
-    const existingKeys = new Set(candidate.attached_files.map((s) => String(s).replace(/\\/g, "/").toLowerCase()));
-    for (const fileEntry of newlyAttached) {
-      const normEntry = String(fileEntry).replace(/\\/g, "/");
-      if (!existingKeys.has(normEntry.toLowerCase())) {
-        candidate.attached_files.push(normEntry);
-        existingKeys.add(normEntry.toLowerCase());
+
+    // Apply structured attached_meta updates (preserves independent slices & tracks baseMsgIdx/lastMsgIdx/diffChainLen)
+    for (const upd of metaUpdates) {
+      const fk = upd.fullFileKey;
+      if (!fk) continue;
+      if (upd.kind === "touch_full") {
+        if (candidate.attached_meta[fk]?.full && upd.stamp) {
+          candidate.attached_meta[fk].full.stamp = upd.stamp;
+        }
+        continue;
+      }
+      if (upd.kind === "touch_slice") {
+        const s = candidate.attached_meta[fk]?.slices?.[upd.sliceKey];
+        if (s) {
+          if (upd.stamp) s.stamp = upd.stamp;
+          if (upd.totalLines !== undefined) s.totalLines = upd.totalLines;
+        }
+        continue;
+      }
+      if (upd.kind === "verify_slice") {
+        if (!candidate.attached_meta[fk]) candidate.attached_meta[fk] = {};
+        if (!candidate.attached_meta[fk].slices) candidate.attached_meta[fk].slices = {};
+        candidate.attached_meta[fk].slices[upd.sliceKey] = {
+          start: upd.start,
+          end: upd.end,
+          stamp: upd.stamp ?? null,
+          sha256: upd.sha256 ?? null,
+          totalLines: upd.totalLines ?? null,
+          bytes: upd.bytes ?? null,
+          baseMsgIdx: upd.baseMsgIdx ?? null,
+          lastMsgIdx: upd.lastMsgIdx ?? null,
+          diffChainLen: upd.diffChainLen ?? 0,
+          diffMsgIdxs: Array.isArray(upd.diffMsgIdxs) ? [...upd.diffMsgIdxs] : [],
+          snapshotKey: upd.snapshotKey ?? null,
+          anchorSnapshotKey: upd.anchorSnapshotKey ?? null,
+          anchorSha256: upd.anchorSha256 ?? null,
+        };
+        continue;
+      }
+      if (upd.kind === "shift_slice") {
+        const prevSlice = candidate.attached_meta[fk]?.slices?.[upd.oldSliceKey];
+        if (!candidate.attached_meta[fk]) candidate.attached_meta[fk] = {};
+        if (!candidate.attached_meta[fk].slices) candidate.attached_meta[fk].slices = {};
+        if (prevSlice) {
+          delete candidate.attached_meta[fk].slices[upd.oldSliceKey];
+          candidate.attached_meta[fk].slices[upd.sliceKey] = {
+            ...prevSlice,
+            start: upd.start,
+            end: upd.end,
+            stamp: upd.stamp ?? prevSlice.stamp,
+            totalLines: upd.totalLines ?? prevSlice.totalLines,
+            bytes: upd.bytes ?? prevSlice.bytes,
+            lastMsgIdx: userMsgIdx,
+            diffMsgIdxs: [...(Array.isArray(prevSlice.diffMsgIdxs) ? prevSlice.diffMsgIdxs : []), userMsgIdx],
+            anchorSnapshotKey: null,
+            anchorSha256: null,
+          };
+        }
+        continue;
+      }
+      if (upd.kind === "full") {
+        if (!candidate.attached_meta[fk]) candidate.attached_meta[fk] = {};
+        const prevFull = candidate.attached_meta[fk].full || null;
+        const resetBase = upd.isBaseReset || !prevFull;
+        candidate.attached_meta[fk].full = {
+          stamp: upd.stamp ?? null,
+          sha256: upd.sha256 ?? null,
+          totalLines: upd.totalLines ?? null,
+          bytes: upd.bytes ?? null,
+          baseMsgIdx: resetBase ? userMsgIdx : (prevFull.baseMsgIdx ?? userMsgIdx),
+          lastMsgIdx: userMsgIdx,
+          diffChainLen: resetBase ? 0 : (upd.diffChainLen ?? 0),
+          diffMsgIdxs: resetBase ? [] : [...(Array.isArray(prevFull.diffMsgIdxs) ? prevFull.diffMsgIdxs : []), userMsgIdx],
+          snapshotKey: upd.snapshotKey ?? null,
+          anchorSnapshotKey: resetBase
+            ? (userMsgIdx === 0 ? (upd.snapshotKey ?? null) : null)
+            : (prevFull.anchorSnapshotKey ?? null),
+          anchorSha256: resetBase
+            ? (userMsgIdx === 0 ? (upd.sha256 ?? null) : null)
+            : (prevFull.anchorSha256 ?? null),
+        };
+        // Full resync supersedes stale slices of the same file
+        delete candidate.attached_meta[fk].slices;
+        continue;
+      }
+      if (upd.kind === "slice") {
+        if (!candidate.attached_meta[fk]) candidate.attached_meta[fk] = {};
+        if (!candidate.attached_meta[fk].slices) candidate.attached_meta[fk].slices = {};
+        const prevSlice = candidate.attached_meta[fk].slices[upd.sliceKey] || null;
+        const resetBase = upd.isBaseReset;
+        candidate.attached_meta[fk].slices[upd.sliceKey] = {
+          start: upd.start,
+          end: upd.end,
+          stamp: upd.stamp ?? null,
+          sha256: upd.sha256 ?? null,
+          totalLines: upd.totalLines ?? null,
+          bytes: upd.bytes ?? null,
+          baseMsgIdx: resetBase ? userMsgIdx : (upd.baseMsgIdx ?? prevSlice?.baseMsgIdx ?? userMsgIdx),
+          lastMsgIdx: userMsgIdx,
+          diffChainLen: resetBase ? 0 : (upd.diffChainLen ?? 0),
+          diffMsgIdxs: resetBase
+            ? []
+            : [
+                ...(Array.isArray(upd.prevDiffMsgIdxs) && upd.prevDiffMsgIdxs.length > 0
+                  ? upd.prevDiffMsgIdxs
+                  : Array.isArray(prevSlice?.diffMsgIdxs)
+                    ? prevSlice.diffMsgIdxs
+                    : []),
+                userMsgIdx,
+              ],
+          snapshotKey: upd.snapshotKey ?? null,
+          anchorSnapshotKey: resetBase
+            ? (userMsgIdx === 0 ? (upd.snapshotKey ?? null) : null)
+            : (upd.anchorSnapshotKey ?? prevSlice?.anchorSnapshotKey ?? null),
+          anchorSha256: resetBase
+            ? (userMsgIdx === 0 ? (upd.sha256 ?? null) : null)
+            : (upd.anchorSha256 ?? prevSlice?.anchorSha256 ?? null),
+        };
       }
     }
-    candidate.cachedTokens = (Number(candidate.cachedTokens) || 0) + (Number(callRes?._usage?.cachedTokens) || 0);
+
+    // Persist snapshot sidecar atomically inside session file lock
+    const hasSnapWrites = Object.keys(snapshotUpdates).length > 0;
+    const activeSnapKeys = collectActiveSnapshotKeys(candidate.attached_meta);
+    if (reset && activeSnapKeys.size === 0) {
+      await deleteSessionSnapshots(SESSIONS_DIR, session_id);
+    } else if (reset || hasSnapWrites || binaryClearedFiles.length > 0) {
+      const snaps = reset ? {} : await readSessionSnapshots(SESSIONS_DIR, session_id);
+      for (const [k, v] of Object.entries(snapshotUpdates)) {
+        if (Object.hasOwn(snaps, k)) delete snaps[k];
+        snaps[k] = v;
+      }
+      const keptKeys = await writeSessionSnapshots(SESSIONS_DIR, session_id, snaps, activeSnapKeys);
+      pruneEvictedSnapshotKeys(candidate.attached_meta, keptKeys);
+    }
+
+    const synced = syncLegacyFieldsFromMeta(candidate.attached_meta, [
+      ...candidate.attached_files,
+      ...newlyAttached,
+    ]);
+    candidate.attached_files = synced.attached_files;
+    candidate.attached_stamps = synced.attached_stamps;
+    const turnCached = Math.max(0, Math.trunc(Number(callRes?._usage?.cachedTokens) || 0));
+    candidate.cachedTokens = (Number(candidate.cachedTokens) || 0) + turnCached;
+    candidate.lastCachedTokens = turnCached;
+    if (Number(callRes?._usage?.promptTokens) > 0) {
+      const turnPrompt = Math.trunc(Number(callRes._usage.promptTokens));
+      candidate.lastPromptTokens = turnPrompt;
+      candidate.totalPromptTokens = (Number(candidate.totalPromptTokens) || 0) + turnPrompt;
+    }
     candidate.updatedAt = now;
     await persistSession(candidate);
     sessions.set(session_id, candidate);
@@ -3729,12 +4879,17 @@ async function invokeWithCredential(entry, modelKey, messages, args, config, ctx
 
   const startedAt = Date.now();
   const dispatcher = ctx.useLongDispatcher ? await getAsyncDispatcher() : undefined;
+  const stickyHeaderName =
+    typeof entry.stickySessionHeader === "string" ? entry.stickySessionHeader.trim() : "";
+  const stickySessionVal =
+    body.prompt_cache_key || derivePromptCacheKey(args, messages, ctx.fileMeta?.cacheAnchor);
   const fetchOpts = {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${entry.apiKey}`,
       ...(entry.headers && typeof entry.headers === "object" ? entry.headers : {}),
+      ...(stickyHeaderName && stickySessionVal ? { [stickyHeaderName]: stickySessionVal } : {}),
     },
     body: serialized,
   };
@@ -3751,9 +4906,9 @@ async function invokeWithCredential(entry, modelKey, messages, args, config, ctx
 
   const result = await fetchWithRetries(endpoint, fetchOpts, retryOpts);
   let finalResult = result;
-  // Some gateways reject prompt_cache_key or stream_options with 400/422; strip and retry.
+  // Some gateways reject prompt_cache_key, prompt_cache_retention, stream_options, or reasoning_effort with 400/422; strip and retry.
   let retryBody = null;
-  for (let stripAttempt = 0; stripAttempt < 3; stripAttempt += 1) {
+  for (let stripAttempt = 0; stripAttempt < 4; stripAttempt += 1) {
     if (finalResult.ok || (finalResult.status !== 400 && finalResult.status !== 422)) break;
     const errTxt = String(finalResult.rawText || "");
     const cur = retryBody || { ...body };
@@ -3764,6 +4919,14 @@ async function invokeWithCredential(entry, modelKey, messages, args, config, ctx
     ) {
       delete cur.prompt_cache_key;
       promptCacheKeyRejected.add(cacheCapabilityKey(entry, modelKey));
+      changed = true;
+    }
+    if (
+      cur.prompt_cache_retention !== undefined &&
+      /prompt_cache_retention/i.test(errTxt)
+    ) {
+      delete cur.prompt_cache_retention;
+      promptCacheRetentionRejected.add(cacheCapabilityKey(entry, modelKey));
       changed = true;
     }
     if (cur.stream_options !== undefined && /stream_options|include_usage/i.test(errTxt)) {
@@ -3898,7 +5061,58 @@ function finishInvoke(result, { entry, modelKey, startedAt, effectiveMaxTokens, 
   };
   void recordUsage(usageRecord);
 
-  const usage = `\n\n[${formatUsageLine(norm, costUsd, tier)} | model=${modelName} | finish=${finishReason} | ${elapsedSec}s]`;
+  let cacheMissDiag = "";
+  if (
+    typeof ctx.turnIndex === "number" &&
+    ctx.turnIndex >= 2 &&
+    !entry?.noCache &&
+    norm?.cacheEligible === true &&
+    typeof ctx.prevPromptTokens === "number" &&
+    ctx.prevPromptTokens >= 1024 &&
+    norm.cachedTokens < ctx.prevPromptTokens * 0.2
+  ) {
+    const reasons = [];
+    const prevTs = ctx.prevUpdatedAt ? Date.parse(ctx.prevUpdatedAt) : NaN;
+    if (Number.isFinite(prevTs) && startedAt - prevTs > 5 * 60 * 1000) {
+      reasons.push("idle>5m");
+    }
+    if (ctx.prevReasoningEffort && ctx.reasoningEffort && ctx.prevReasoningEffort !== ctx.reasoningEffort) {
+      reasons.push(`effort changed (${ctx.prevReasoningEffort}->${ctx.reasoningEffort})`);
+    }
+    if (ctx.prevModel && ctx.prevModel !== modelKey) {
+      reasons.push(`model changed (${ctx.prevModel}->${modelKey})`);
+    }
+    if (ctx.fallbackFrom) {
+      reasons.push(`fallback from ${ctx.fallbackFrom}`);
+    }
+    if (reasons.length === 0) {
+      reasons.push("idle>5m? / effort changed? / relay rotated?");
+    }
+    cacheMissDiag = ` [cache-miss: ${reasons.join(" / ")}]`;
+  }
+
+  const sessionPart = ctx.chatSessionId
+    ? ` | session=${ctx.chatSessionId} (turn ${typeof ctx.turnIndex === "number" ? ctx.turnIndex : 1})`
+    : "";
+
+  let coldSessionDiag = "";
+  if (
+    ctx.chatSessionId &&
+    ctx.turnIndex === 1 &&
+    Array.isArray(ctx.siblings) &&
+    ctx.siblings.length > 0
+  ) {
+    const s = ctx.siblings[0];
+    const promptPart = s.lastPromptTokens > 0 ? `, ~${Math.round(s.lastPromptTokens / 1000)}K prompt` : "";
+    coldSessionDiag = ` [cold-session: sibling lane "${s.id}" exists (same model, ${s.turns} turn${s.turns === 1 ? "" : "s"}${promptPart}, ${s.ageMin}m ago) — continue via session_id:"${s.id}" (new stage ≠ new session)]`;
+  }
+
+  const sessionWarningsDiag =
+    Array.isArray(ctx.sessionWarnings) && ctx.sessionWarnings.length > 0
+      ? ctx.sessionWarnings.map((w) => ` [session-warning: ${w}]`).join("")
+      : "";
+
+  const usage = `\n\n[${formatUsageLine(norm, costUsd, tier)} | model=${modelName} | finish=${finishReason} | ${elapsedSec}s${sessionPart}]${cacheMissDiag}${coldSessionDiag}${sessionWarningsDiag}`;
 
   let warning = "";
   if (!content.trim() && finishReason === "length") {
@@ -4001,6 +5215,7 @@ function findNextViableFallback(queue, seen, models, messages, args, config, dea
 async function callExternalModel(args, opts = {}) {
   const prepared = opts.prepared || (await prepareCall(args));
   const { config, models, modelKey, messages, fileMeta, plan } = prepared;
+  const effectiveArgs = prepared.effectiveArgs || args;
   if (plan.errors.length > 0) {
     throw new Error(plan.errors[0]);
   }
@@ -4022,7 +5237,7 @@ async function callExternalModel(args, opts = {}) {
     while (currentKey && models[currentKey]) {
       enqueueFallbacks(currentKey, models, queue, seen);
       const currentEntry = models[currentKey];
-      const nextKey = findNextViableFallback(queue, seen, models, messages, args, config, deadProviders);
+      const nextKey = findNextViableFallback(queue, seen, models, messages, effectiveArgs, config, deadProviders);
       const hasNext = Boolean(nextKey);
 
       // Leave budget for a viable fallback only: cap this hop to a share of the remaining shared deadline
@@ -4034,7 +5249,7 @@ async function callExternalModel(args, opts = {}) {
           : controller.signal;
 
       try {
-        const res = await invokeEntry(currentEntry, currentKey, messages, args, config, {
+        const res = await invokeEntry(currentEntry, currentKey, messages, effectiveArgs, config, {
           signal: hopSignal,
           maxRetries: opts.maxRetries,
           backoffBaseMs: opts.backoffBaseMs,
@@ -4043,12 +5258,18 @@ async function callExternalModel(args, opts = {}) {
           slowMaxRetries: opts.slowMaxRetries,
           hasFallback: hasNext,
           useLongDispatcher: opts.useLongDispatcher,
-          includeReasoning: args.include_reasoning === true,
+          includeReasoning: effectiveArgs.include_reasoning === true,
           source: opts.source,
           jobId: opts.jobId,
           credentialId: currentKey === prepared.sessionMeta?.previousModel ? prepared.sessionMeta?.credentialId : null,
           chatSessionId: prepared.sessionMeta?.session_id || null,
           turnIndex: prepared.sessionMeta ? Math.floor((prepared.sessionMeta.historyCount || 0) / 2) + 1 : 1,
+          siblings: prepared.sessionMeta?.siblings || [],
+          sessionWarnings: prepared.sessionMeta?.sessionWarnings || [],
+          prevPromptTokens: prepared.sessionMeta?.previousPromptTokens || 0,
+          prevUpdatedAt: prepared.sessionMeta?.previousUpdatedAt || null,
+          prevReasoningEffort: prepared.sessionMeta?.previousReasoningEffort || null,
+          prevModel: prepared.sessionMeta?.previousModel || null,
           fallbackFrom: currentKey !== modelKey ? modelKey : null,
           priorRouteFailures: failures.length,
           fileMeta,
@@ -4089,7 +5310,7 @@ async function callExternalModel(args, opts = {}) {
         }
         if (nextKey && models[nextKey] && isProviderOrModelDead(models[nextKey], nextKey, deadProviders)) {
           enqueueFallbacks(nextKey, models, queue, seen);
-          currentKey = findNextViableFallback(queue, seen, models, messages, args, config, deadProviders);
+          currentKey = findNextViableFallback(queue, seen, models, messages, effectiveArgs, config, deadProviders);
         } else {
           currentKey = nextKey;
         }
@@ -4659,8 +5880,9 @@ async function handleRequest(msg) {
           if (!session) {
             throw new Error(`Session not found: "${sid}"`);
           }
+          const { attached_meta: _omitMeta, ...publicSession } = session;
           const slim = {
-            ...session,
+            ...publicSession,
             messages: (session.messages || []).map((m) => ({
               ...m,
               content: stripAttachedFileBlocksForSummary(m?.content),
@@ -4725,6 +5947,8 @@ async function handleRequest(msg) {
               ...(args.model ? { model: args.model } : {}),
               ...(args.system ? { system: args.system } : {}),
               ...(Array.isArray(args.file_paths) ? { file_paths: args.file_paths } : {}),
+              ...(Array.isArray(args.pinned_files) ? { pinned_files: args.pinned_files } : {}),
+              ...(typeof args.attachment_mode === "string" ? { attachment_mode: args.attachment_mode } : {}),
               ...(args.reasoning_effort ? { reasoning_effort: args.reasoning_effort } : {}),
               ...(args.reset_session === true ? { reset_session: true } : {}),
               ...(typeof args.keep_warm === "boolean" ? { keep_warm: args.keep_warm } : {}),
@@ -4858,6 +6082,18 @@ async function handleRequest(msg) {
         for (const option of ["streamUsage", "keepWarm", "promptCacheKey", "noCache", "disabled"]) {
           if (typeof args[option] === "boolean") entry[option] = args[option];
           else if (args[option] === undefined && typeof prev[option] === "boolean") entry[option] = prev[option];
+        }
+        for (const strOpt of ["promptCacheRetention", "stickySessionHeader"]) {
+          if (typeof args[strOpt] === "string" && args[strOpt].trim()) entry[strOpt] = args[strOpt].trim();
+          else if (args[strOpt] === undefined && typeof prev[strOpt] === "string" && prev[strOpt].trim()) {
+            entry[strOpt] = prev[strOpt].trim();
+          }
+        }
+        for (const intOpt of ["keepaliveMaxInputTokens", "keepaliveIntervalMs"]) {
+          if (typeof args[intOpt] === "number" && args[intOpt] > 0) entry[intOpt] = Math.trunc(args[intOpt]);
+          else if (args[intOpt] === undefined && typeof prev[intOpt] === "number" && prev[intOpt] > 0) {
+            entry[intOpt] = Math.trunc(prev[intOpt]);
+          }
         }
         if (prev.headers && typeof prev.headers === "object" && !Array.isArray(prev.headers)) {
           entry.headers = { ...prev.headers };

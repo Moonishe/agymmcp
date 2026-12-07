@@ -2476,4 +2476,58 @@ describe("external-models MCP server (P1–P5)", () => {
       await fsp.rm(ka429Tmp, { recursive: true, force: true });
     }
   });
+
+  it("P16: session_id schema contract, session=<id> (turn N) footer, cold-session sibling hint, sessionWarnings in footer, and summarizeSession lastPromptTokens/ageMinutes", async () => {
+    const toolsResp = await client.request("tools/list");
+    const askTool = toolsResp.result.tools.find((t) => t.name === "ask_external_model");
+    assert.match(askTool.inputSchema.properties.session_id.description, /<repo>-<model>/);
+
+    const appPath = path.join(fixturesDir, "src", "app.ts");
+    // Turn 1 on "oxigram-audit-sol"
+    const t1 = await client.callTool("ask_external_model", {
+      session_id: "oxigram-audit-sol",
+      model: "gpt-6.2-sol",
+      system: "Initial system prompt",
+      file_paths: [appPath],
+      prompt: "Stage 1 audit",
+    });
+    assert.ok(!t1.result.isError, t1.result.content[0].text);
+    assert.match(t1.result.content[0].text, /session=oxigram-audit-sol \(turn 1\)/);
+
+    // Turn 2 with conflicting system prompt -> sessionWarnings shown in footer
+    const t2 = await client.callTool("ask_external_model", {
+      session_id: "oxigram-audit-sol",
+      model: "gpt-6.2-sol",
+      system: "Conflicting system prompt",
+      prompt: "Stage 2 follow-up",
+    });
+    assert.ok(!t2.result.isError, t2.result.content[0].text);
+    assert.match(t2.result.content[0].text, /session=oxigram-audit-sol \(turn 2\)/);
+    assert.match(t2.result.content[0].text, /\[session-warning:.*Ignored conflicting system prompt/);
+
+    // New cold session "oxigram-rereview-sol" on same model & repo token -> cold-session sibling hint in footer
+    const cold = await client.callTool("ask_external_model", {
+      session_id: "oxigram-rereview-sol",
+      model: "gpt-6.2-sol",
+      file_paths: [appPath],
+      prompt: "Cold stage 2",
+    });
+    assert.ok(!cold.result.isError, cold.result.content[0].text);
+    assert.match(cold.result.content[0].text, /session=oxigram-rereview-sol \(turn 1\)/);
+    assert.match(
+      cold.result.content[0].text,
+      /\[cold-session: sibling lane "oxigram-audit-sol" exists .* continue via session_id:"oxigram-audit-sol"/
+    );
+
+    // summarizeSession via manage_external_session(list) includes lastPromptTokens & ageMinutes
+    const listResp = await client.callTool("manage_external_session", { action: "list" });
+    assert.ok(!listResp.result.isError, listResp.result.content[0].text);
+    const sessions = listResp.result.structuredContent?.sessions || JSON.parse(listResp.result.content[0].text);
+    const found = sessions.find((s) => s.session_id === "oxigram-audit-sol");
+    assert.ok(found, "Expected oxigram-audit-sol in session list");
+    assert.equal(typeof found.lastPromptTokens, "number");
+    assert.ok(found.lastPromptTokens > 0, `Expected lastPromptTokens > 0, got ${found.lastPromptTokens}`);
+    assert.equal(typeof found.ageMinutes, "number");
+    assert.ok(found.ageMinutes >= 0);
+  });
 });
