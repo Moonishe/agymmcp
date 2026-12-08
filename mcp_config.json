@@ -7,7 +7,7 @@
       ],
       "tools": {
         "ask_external_model": {
-          "eager": true
+          "eager": false
         },
         "start_external_task": {
           "eager": true

@@ -345,7 +345,8 @@ function estimateAttachmentBytes(filePaths, alreadyAttached = [], attachedStamps
         bytes += dirEst.bytes;
         fileCount += dirEst.fileCount;
       } else if (m) {
-        if (BINARY_EXTS.has(path.extname(filePath).toLowerCase())) {
+        const lower = path.basename(filePath).toLowerCase();
+        if (isIgnoredFile(lower, false)) {
           continue;
         }
         const start = Math.max(1, Number(m[2]));
