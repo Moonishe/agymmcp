@@ -411,7 +411,7 @@ function deriveAutoSessionId(payload, modelKey = "") {
   const modelSlug = slugifySessionPart(modelKey, "").slice(0, 20).replace(/[^a-z0-9]+$/g, "");
   const scope = crypto
     .createHash("sha256")
-    .update(JSON.stringify([canonical, conversation.trim(), modelSlug || ""]))
+    .update(JSON.stringify([canonical, conversation.trim(), String(modelKey || "").trim().toLowerCase()]))
     .digest("hex")
     .slice(0, 20);
   const repo = slugifySessionPart(path.basename(root), "workspace").slice(0, 20).replace(/[^a-z0-9]+$/g, "");
@@ -679,15 +679,18 @@ async function main() {
   // and default multi-job blocking polls to mode: "any" when omitted.
   if (mode === "poll") {
     const pollOverwrite = {};
+    const envPollParsed = parseNumericToken(process.env.EXTERNAL_MODELS_POLL_WAIT_SECONDS);
+    const defaultPollWait =
+      envPollParsed !== null ? Math.max(0, Math.min(150, envPollParsed.num)) : 120;
     const rawWait = args.wait_seconds;
     const isOmitted =
       rawWait === undefined ||
       rawWait === null ||
       (typeof rawWait === "string" && rawWait.trim() === "");
-    let effectiveWait = 120;
+    let effectiveWait = defaultPollWait;
     if (isOmitted) {
-      pollOverwrite.wait_seconds = 120;
-      effectiveWait = 120;
+      pollOverwrite.wait_seconds = defaultPollWait;
+      effectiveWait = defaultPollWait;
     } else {
       const parsedWait = parseNumericToken(rawWait);
       if (parsedWait !== null) {
@@ -922,11 +925,14 @@ async function main() {
     return;
   }
 
+  const defaultEffortRaw = entry?.defaultReasoningEffort || config?.defaultReasoningEffort || "";
+  const defaultEffort = typeof defaultEffortRaw === "string" ? defaultEffortRaw.trim().toLowerCase() : "";
   const pinnedEffortRaw = existingSession?.lastReasoningEffort || matchedAutoSession?.lastReasoningEffort || "";
   const pinnedEffort = typeof pinnedEffortRaw === "string" ? pinnedEffortRaw.trim().toLowerCase() : "";
+  const policyEffort = effort || pinnedEffort || defaultEffort;
 
   if (mode === "sync" || mode === "manage") {
-    if (totalBytes >= 40_000 || ((effort === "xhigh" || effort === "max") && fileCount > 0)) {
+    if (totalBytes >= 40_000 || ((policyEffort === "xhigh" || policyEffort === "max") && fileCount > 0)) {
       process.stdout.write(JSON.stringify({ decision: "deny", reason: DENY_REASON }));
       return;
     }
@@ -943,9 +949,7 @@ async function main() {
     }
   }
 
-  const defaultEffortRaw = entry?.defaultReasoningEffort || config?.defaultReasoningEffort || "";
-  const defaultEffort = typeof defaultEffortRaw === "string" ? defaultEffortRaw.trim().toLowerCase() : "";
-  const effectiveEffort = overwrite.reasoning_effort || effort || pinnedEffort || defaultEffort;
+  const effectiveEffort = overwrite.reasoning_effort || policyEffort;
   const parsedMaxTokens = mode === "manage" ? null : parseNumericToken(args.max_tokens);
   if (parsedMaxTokens !== null) {
     if (effectiveEffort !== "low") {

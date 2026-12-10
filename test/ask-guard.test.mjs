@@ -1092,4 +1092,37 @@ describe("hooks/ask-guard.mjs", () => {
       await fsp.rm(reuseTmp, { recursive: true, force: true });
     }
   });
+
+  it("supports EXTERNAL_MODELS_POLL_WAIT_SECONDS and denies inherited default xhigh with attachments in sync mode", async () => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "mmcp-poll-env-"));
+    try {
+      const cfgPath = path.join(tmp, "gateways.json");
+      const sampleFile = path.join(tmp, "code.js");
+      await fsp.writeFile(sampleFile, "export const x = 1;\n", "utf8");
+      await fsp.writeFile(
+        cfgPath,
+        JSON.stringify({
+          defaultModel: "gpt-6.2-sol",
+          defaultReasoningEffort: "xhigh",
+          models: { "gpt-6.2-sol": { model: "gpt-6.2-sol" } },
+        })
+      );
+      const pollCustom = runGuard(
+        "poll",
+        { job_id: "j1" },
+        { ...process.env, EXTERNAL_MODELS_POLL_WAIT_SECONDS: "45" }
+      );
+      assert.equal(pollCustom.decision, "allow");
+      assert.equal(pollCustom.overwrite?.wait_seconds, 45);
+
+      const syncXhighDefault = runGuard(
+        "sync",
+        { model: "gpt-6.2-sol", prompt: "check", file_paths: [sampleFile] },
+        { ...process.env, EXTERNAL_MODELS_CONFIG_PATH: cfgPath, EXTERNAL_MODELS_AUTO_SESSION: "0" }
+      );
+      assert.equal(syncXhighDefault.decision, "deny");
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
