@@ -675,7 +675,12 @@ describe("hooks/ask-guard.mjs", () => {
         undefined
       );
       assert.equal(
-        runAutoGuard("async", { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 0 }, autoEnv, { cwd: repoDir }).overwrite?.session_id,
+        runAutoGuard(
+          "async",
+          { model: "gpt-6.2-sol", prompt: "A".repeat(2200), wait_seconds: 0 },
+          { ...autoEnv, EXTERNAL_MODELS_AUTO_POOL: "0" },
+          { cwd: repoDir }
+        ).overwrite?.session_id,
         undefined
       );
       // Async with default/positive wait_seconds IS eligible
@@ -1121,6 +1126,68 @@ describe("hooks/ask-guard.mjs", () => {
         { ...process.env, EXTERNAL_MODELS_CONFIG_PATH: cfgPath, EXTERNAL_MODELS_AUTO_SESSION: "0" }
       );
       assert.equal(syncXhighDefault.decision, "deny");
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports EXTERNAL_MODELS_START_WAIT_SECONDS and assigns free warm pool slots on parallel fan-out", async () => {
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "mmcp-pool-"));
+    try {
+      const stateDir = path.join(tmp, "state");
+      const sessDir = path.join(tmp, "sessions");
+      const jobsDir = path.join(tmp, "jobs");
+      const cfgPath = path.join(tmp, "gateways.json");
+      await fsp.mkdir(stateDir, { recursive: true });
+      await fsp.mkdir(sessDir, { recursive: true });
+      await fsp.mkdir(jobsDir, { recursive: true });
+      await fsp.writeFile(
+        cfgPath,
+        JSON.stringify({
+          defaultModel: "gpt-6.2-sol",
+          models: { "gpt-6.2-sol": { model: "gpt-6.2-sol" } },
+        })
+      );
+      const env = {
+        ...process.env,
+        EXTERNAL_MODELS_CONFIG_PATH: cfgPath,
+        EXTERNAL_MODELS_STATE_DIR: stateDir,
+        EXTERNAL_MODELS_SESSIONS_DIR: sessDir,
+        EXTERNAL_MODELS_JOBS_DIR: jobsDir,
+        EXTERNAL_MODELS_START_WAIT_SECONDS: "45",
+      };
+
+      // 1. Omitted wait_seconds on start_external_task gets EXTERNAL_MODELS_START_WAIT_SECONDS=45
+      const startDefault = runGuard(
+        "async",
+        { model: "gpt-6.2-sol", prompt: "P".repeat(2200) },
+        env,
+        { conversation_id: "pool-conv" }
+      );
+      assert.equal(startDefault.decision, "allow");
+      assert.equal(startDefault.overwrite?.wait_seconds, 45);
+
+      // 2. Two parallel fan-outs (wait_seconds: 0) claim distinct warm pool slots (-chat and -pool-2)
+      const fan1 = runGuard(
+        "async",
+        { model: "gpt-6.2-sol", prompt: "P".repeat(2200), wait_seconds: 0 },
+        env,
+        { conversation_id: "pool-fanout" }
+      );
+      assert.equal(fan1.decision, "allow");
+      const slot1 = fan1.overwrite?.session_id;
+      assert.match(slot1, /-chat$/);
+
+      const fan2 = runGuard(
+        "async",
+        { model: "gpt-6.2-sol", prompt: "Q".repeat(2200), wait_seconds: 0 },
+        env,
+        { conversation_id: "pool-fanout" }
+      );
+      assert.equal(fan2.decision, "allow");
+      assert.equal(fan2.overwrite?.wait_seconds, undefined);
+      assert.match(fan2.overwrite?.session_id, /-pool-2$/);
+      assert.notEqual(fan2.overwrite?.session_id, slot1);
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }

@@ -198,7 +198,7 @@ test("cache fidelity, credential routing, session integrity and attachment prefl
     assert.notEqual(id,hook("async",{},repoA,"other-conversation").overwrite.session_id);
     assert.ok(!hook("async",{},repoA).overwrite?.session_id);
     assert.equal(hook("async",{dry_run:true},repoA,"one-conversation").overwrite.session_id,id);
-    assert.ok(!hook("async",{wait_seconds:0},repoA,"one-conversation").overwrite?.session_id);
+    assert.equal(hook("async",{wait_seconds:0},repoA,"one-conversation").overwrite?.session_id,id);
     await writeFile(path.join(repoA,".env"),"FAKE_TEST_KEY=x");
     await writeFile(path.join(repoA,"app.js"),"export const fixture=1");
     await writeFile(path.join(repoA,"ignored.txt"),"ignored fixture");

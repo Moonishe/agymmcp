@@ -448,6 +448,99 @@ function writeJsonState(fp, obj) {
   }
 }
 
+const POOL_CLAIMS_FILE = path.join(STATE_BASE_DIR, "pool-claims.json");
+const POOL_CLAIM_TTL_MS = 30_000;
+const POOL_MAX_SLOTS = 8;
+const AUTO_POOL_ENABLED = !["0", "false", "no", "off"].includes(
+  (process.env.EXTERNAL_MODELS_AUTO_POOL || "").trim().toLowerCase()
+);
+
+function getActivePoolClaims(now = Date.now()) {
+  const claims = readJsonState(POOL_CLAIMS_FILE);
+  const active = new Set();
+  for (const [sid, ts] of Object.entries(claims)) {
+    if (typeof ts === "number" && now - ts < POOL_CLAIM_TTL_MS) {
+      active.add(sid);
+    }
+  }
+  return { claims, active };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function claimPoolSessionId(payload, modelKey, argSys, { reservePrimary = true } = {}) {
+  const primaryId = deriveAutoSessionId(payload, modelKey);
+  if (!primaryId) return null;
+  const base = primaryId.replace(/-chat$/, "");
+  const lockPath = `${POOL_CLAIMS_FILE}.lock`;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let lockFd = null;
+  try {
+    fs.mkdirSync(path.dirname(POOL_CLAIMS_FILE), { recursive: true });
+    for (let i = 0; i < 25; i++) {
+      try {
+        lockFd = fs.openSync(lockPath, "wx");
+        fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, token: lockToken }), "utf8");
+        break;
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 15_000) {
+            let ownerPid = null;
+            try {
+              ownerPid = JSON.parse(fs.readFileSync(lockPath, "utf8"))?.pid;
+            } catch {}
+            if (!isPidAlive(ownerPid)) {
+              fs.unlinkSync(lockPath);
+            }
+          }
+        } catch {}
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    if (lockFd === null) return null;
+    const now = Date.now();
+    const busy = getBusySessionIdsSync();
+    const { claims, active } = getActivePoolClaims(now);
+    for (const [k, ts] of Object.entries(claims)) {
+      if (typeof ts !== "number" || now - ts >= POOL_CLAIM_TTL_MS) delete claims[k];
+    }
+    for (let slot = 1; slot <= POOL_MAX_SLOTS; slot++) {
+      const candId = slot === 1 ? primaryId : `${base}-pool-${slot}`;
+      if (busy.has(candId) || active.has(candId)) continue;
+      if (fs.existsSync(path.join(SESSIONS_DIR, `${candId}.lock`))) continue;
+      const existing = loadSessionSafe(candId);
+      if (existing) {
+        const storedSys = typeof existing.system === "string" ? existing.system : "";
+        if (argSys && storedSys !== argSys) continue;
+      }
+      if (slot === 1 && !reservePrimary) {
+        return { id: candId, session: existing };
+      }
+      claims[candId] = now;
+      writeJsonState(POOL_CLAIMS_FILE, claims);
+      return { id: candId, session: existing };
+    }
+    return null;
+  } finally {
+    if (lockFd !== null) {
+      try { fs.closeSync(lockFd); } catch {}
+      try {
+        const cur = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        if (cur?.token === lockToken) fs.unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+}
+
 function recordSessionOwner(sessionId, convId, modelKey) {
   if (!sessionId || !convId) return;
   const now = Date.now();
@@ -814,7 +907,14 @@ async function main() {
   const convId = getConversationId(payload);
   const parsedAsyncWait = mode === "async" ? parseNumericToken(args.wait_seconds) : null;
   const isParallelFanOut = mode === "async" && parsedAsyncWait !== null && parsedAsyncWait.num === 0;
-  const autoSessionModeOk = mode === "sync" || (mode === "async" && !isParallelFanOut);
+  if (mode === "async" && parsedAsyncWait === null) {
+    const envStartParsed = parseNumericToken(process.env.EXTERNAL_MODELS_START_WAIT_SECONDS);
+    if (envStartParsed !== null) {
+      overwrite.wait_seconds = Math.max(0, Math.min(150, envStartParsed.num));
+    }
+  }
+  const autoSessionModeOk =
+    mode === "sync" || (mode === "async" && (!isParallelFanOut || AUTO_POOL_ENABLED));
   const isFreeOrNoCache =
     modelKey.toLowerCase().endsWith("-free") ||
     String(entry?.model || "").toLowerCase().endsWith("-free") ||
@@ -869,11 +969,21 @@ async function main() {
     args.reset_session !== true &&
     !isFreeOrNoCache
   ) {
-    const autoId = deriveAutoSessionId(payload, modelKey);
-    const autoSession = autoId ? loadSessionSafe(autoId) : null;
+    const argSys = typeof args.system === "string" ? args.system : "";
+    let autoId = null;
+    let autoSession = null;
     const isTinyOneOff = rawPromptBytes < 2048 && fileCount === 0;
+    if (AUTO_POOL_ENABLED && !dryRun && !isTinyOneOff) {
+      const claimed = claimPoolSessionId(payload, modelKey, argSys, { reservePrimary: isParallelFanOut });
+      if (claimed) {
+        autoId = claimed.id;
+        autoSession = claimed.session;
+      }
+    } else if (!isParallelFanOut) {
+      autoId = deriveAutoSessionId(payload, modelKey);
+      autoSession = autoId ? loadSessionSafe(autoId) : null;
+    }
     if (autoId && (autoSession || !isTinyOneOff)) {
-      const argSys = typeof args.system === "string" ? args.system : "";
       const storedSys = typeof autoSession?.system === "string" ? autoSession.system : "";
       const systemConflicts = Boolean(autoSession && argSys.length > 0 && argSys !== storedSys);
       if (!systemConflicts) {

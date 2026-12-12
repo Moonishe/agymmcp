@@ -47,9 +47,15 @@ const USAGE_MAX_LINES = 5000;
 const USAGE_KEEP_LINES = 3000;
 const SESSION_STARTED_AT = new Date().toISOString();
 const SESSION_ID = `${process.pid}-${Date.now().toString(36)}`;
-const DEFAULT_START_WAIT_SECONDS = 135;
-const DEFAULT_GET_WAIT_SECONDS = 120;
 const MAX_WAIT_SECONDS = 150;
+function parseEnvWaitSeconds(envName, fallback) {
+  const raw = (process.env[envName] || "").trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.min(MAX_WAIT_SECONDS, Math.trunc(n))) : fallback;
+}
+const DEFAULT_START_WAIT_SECONDS = parseEnvWaitSeconds("EXTERNAL_MODELS_START_WAIT_SECONDS", 135);
+const DEFAULT_GET_WAIT_SECONDS = parseEnvWaitSeconds("EXTERNAL_MODELS_POLL_WAIT_SECONDS", 120);
 const APP_URI = "ui://external-models/panel.html";
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 523, 524]);
 const PROVIDER_DEAD_STATUSES = new Set([401, 402, 403]);
@@ -6334,7 +6340,9 @@ async function handleRequest(msg) {
             out.still_running.join(", ") +
             "). Do NOT end your turn or use schedule(). Call get_external_task({ job_ids: " +
             JSON.stringify(out.still_running) +
-            ", wait_seconds: 120 }) again right now.";
+            ", wait_seconds: " +
+            DEFAULT_GET_WAIT_SECONDS +
+            " }) again right now.";
         }
         sendResult(id, {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
@@ -6370,7 +6378,9 @@ async function handleRequest(msg) {
             out.still_running.join(", ") +
             "). Do NOT end your turn or use schedule(). Call get_external_task({ job_ids: " +
             JSON.stringify(out.still_running) +
-            ", wait_seconds: 120 }) again right now.";
+            ", wait_seconds: " +
+            DEFAULT_GET_WAIT_SECONDS +
+            " }) again right now.";
         }
         sendResult(id, {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
