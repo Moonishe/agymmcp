@@ -237,7 +237,7 @@ describe("hooks/ask-guard.mjs", () => {
     assert.deepEqual(explicitZero, { decision: "allow" });
 
     const explicitCustom = runGuard("poll", { job_ids: ["a", "b"], wait_seconds: 60 });
-    assert.deepEqual(explicitCustom, { decision: "allow", overwrite: { mode: "any" } });
+    assert.deepEqual(explicitCustom, { decision: "allow" });
 
     const stringWait = runGuard("poll", { job_id: "abc12345", wait_seconds: "120" });
     assert.deepEqual(stringWait, { decision: "allow", overwrite: { wait_seconds: 120 } });
@@ -556,24 +556,26 @@ describe("hooks/ask-guard.mjs", () => {
     assert.match(out.reason, /8000 B/);
   });
 
-  it("poll mode auto-sets mode: 'any' for multi-job blocking waits and preserves explicit mode / non-blocking peeks", () => {
-    // Multi-job with omitted wait_seconds and omitted mode -> merges both into one overwrite
+  it("poll mode preserves omitted mode (defaulting to server 'all') and auto-enables wait_seconds", () => {
+    // Multi-job with omitted wait_seconds and omitted mode -> only sets wait_seconds: 120 (no forced mode: "any")
     const multiOmitted = runGuard("poll", { job_ids: ["j1", "j2"] });
-    assert.deepEqual(multiOmitted, { decision: "allow", overwrite: { wait_seconds: 120, mode: "any" } });
+    assert.deepEqual(multiOmitted, { decision: "allow", overwrite: { wait_seconds: 120 } });
 
-    // Combined job_id + job_ids counted as unique IDs
+    // Coerces string wait_seconds without overriding mode
     const combined = runGuard("poll", { job_id: "j1", job_ids: ["j2"], wait_seconds: "30" });
-    assert.deepEqual(combined, { decision: "allow", overwrite: { wait_seconds: 30, mode: "any" } });
+    assert.deepEqual(combined, { decision: "allow", overwrite: { wait_seconds: 30 } });
 
-    // Duplicate IDs collapse to 1 unique ID -> no mode: "any"
+    // Duplicate IDs with valid wait_seconds -> allow unchanged
     const dupes = runGuard("poll", { job_id: "j1", job_ids: ["j1"], wait_seconds: 60 });
     assert.deepEqual(dupes, { decision: "allow" });
 
-    // Explicit mode: "all" is preserved
+    // Explicit mode: "any" or "all" is preserved
     const explicitAll = runGuard("poll", { job_ids: ["j1", "j2"], wait_seconds: 60, mode: "all" });
     assert.deepEqual(explicitAll, { decision: "allow" });
+    const explicitAny = runGuard("poll", { job_ids: ["j1", "j2"], wait_seconds: 60, mode: "any" });
+    assert.deepEqual(explicitAny, { decision: "allow" });
 
-    // wait_seconds: 0 (non-blocking peek) does not inject mode: "any"
+    // wait_seconds: 0 (non-blocking peek) is preserved
     const peekMulti = runGuard("poll", { job_ids: ["j1", "j2"], wait_seconds: 0 });
     assert.deepEqual(peekMulti, { decision: "allow" });
   });

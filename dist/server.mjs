@@ -5304,11 +5304,14 @@ async function callExternalModel(args, opts = {}) {
           content: [{ type: "text", text: spilled.text }],
         };
       } catch (err) {
-        failures.push({ key: currentKey, message: String(err?.message || err) });
+        const isModelUnavailable =
+          err?.httpStatus === 404 ||
+          /model_not_found|not supported by any configured account|model .* does not exist/i.test(String(err?.message || ""));
+        failures.push({ key: currentKey, message: String(err?.message || err), unavailable: isModelUnavailable });
         if (controller.signal.aborted) break;
-        if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus) || err?.providerQuotaDead) {
+        if (PROVIDER_DEAD_STATUSES.has(err?.httpStatus) || err?.providerQuotaDead || isModelUnavailable) {
           const failedEntry = err?._failedApiKey ? { ...currentEntry, apiKey: err._failedApiKey } : currentEntry;
-          if (err?.httpStatus === 403) {
+          if (err?.httpStatus === 403 || isModelUnavailable) {
             deadProviders.add(providerModelKey(failedEntry, currentKey));
           } else {
             deadProviders.add(providerKey(failedEntry));
@@ -5326,8 +5329,20 @@ async function callExternalModel(args, opts = {}) {
     clearTimeout(deadlineTimer);
   }
 
-  if (failures.length === 1) throw new Error(failures[0].message);
-  throw new Error(failures.map((f) => `"${f.key}" failed (${f.message})`).join("; "));
+  const baseErr =
+    failures.length === 1
+      ? failures[0].message
+      : failures.map((f) => `"${f.key}" failed (${f.message})`).join("; ");
+  const unavailableKeys = [...new Set(failures.filter((f) => f.unavailable).map((f) => f.key))];
+  if (unavailableKeys.length > 0) {
+    const candidates = Object.entries(models)
+      .filter(([k, e]) => e && !e.disabled && k !== modelKey && !isProviderOrModelDead(e, k, deadProviders))
+      .map(([k]) => k);
+    throw new Error(
+      `${baseErr} [MODEL_UNAVAILABLE: ${unavailableKeys.map((k) => `"${k}"`).join(", ")} rejected as unavailable; configured fallback candidates: ${candidates.join(", ") || "none"}. Retry with an available alias if suitable.]`
+    );
+  }
+  throw new Error(baseErr);
 }
 
 const SYNC_OPTS = { deadlineMs: SYNC_DEADLINE_MS, maxRetries: 2, backoffBaseMs: 1000, jitter: false, slowSkipMs: 45_000 };

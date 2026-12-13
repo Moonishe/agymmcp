@@ -520,7 +520,10 @@ function claimPoolSessionId(payload, modelKey, argSys, { reservePrimary = true }
       const existing = loadSessionSafe(candId);
       if (existing) {
         const storedSys = typeof existing.system === "string" ? existing.system : "";
-        if (argSys && storedSys !== argSys) continue;
+        if (argSys && storedSys !== argSys) {
+          if (slot === 1 && !reservePrimary) return null;
+          continue;
+        }
       }
       if (slot === 1 && !reservePrimary) {
         return { id: candId, session: existing };
@@ -768,8 +771,8 @@ async function main() {
   }
 
   // Mode "poll": auto-enable long-poll wait_seconds: 120 when omitted on get_external_task,
-  // coerce numeric strings, clamp to 0..150 (explicit wait_seconds: 0 is preserved),
-  // and default multi-job blocking polls to mode: "any" when omitted.
+  // coerce numeric strings, and clamp to 0..150 (explicit wait_seconds: 0 is preserved).
+  // Omit mode lets server.mjs default ("all") apply so parallel batches finish in 1 poll turn.
   if (mode === "poll") {
     const pollOverwrite = {};
     const envPollParsed = parseNumericToken(process.env.EXTERNAL_MODELS_POLL_WAIT_SECONDS);
@@ -793,26 +796,6 @@ async function main() {
           pollOverwrite.wait_seconds = clamped;
         }
       }
-    }
-
-    const uniqueIds = new Set();
-    if (typeof args.job_id === "string" && args.job_id.trim()) {
-      uniqueIds.add(args.job_id.trim());
-    } else if (typeof args.job_id === "number" && Number.isFinite(args.job_id)) {
-      uniqueIds.add(String(args.job_id));
-    }
-    if (Array.isArray(args.job_ids)) {
-      for (const jid of args.job_ids) {
-        const s = String(jid ?? "").trim();
-        if (s) uniqueIds.add(s);
-      }
-    }
-    const modeOmitted =
-      args.mode === undefined ||
-      args.mode === null ||
-      (typeof args.mode === "string" && args.mode.trim() === "");
-    if (uniqueIds.size > 1 && modeOmitted && effectiveWait > 0) {
-      pollOverwrite.mode = "any";
     }
 
     if (Object.keys(pollOverwrite).length > 0) {
